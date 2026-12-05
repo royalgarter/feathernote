@@ -177,6 +177,14 @@
 	}
 }
 
+/* Android: native select popup (copy/search/translate) renders above the selection start;
+   with text on the first line it lands under the sticky toolbar. Mimic an empty first line. */
+@media (max-width: 768px) {
+	.EasyMDEContainer .CodeMirror-lines {
+		padding-top: 3rem;
+	}
+}
+
 .EasyMDEContainer .editor-preview {
 	/*padding-left: 40px;*/
 	font-family: monospace;
