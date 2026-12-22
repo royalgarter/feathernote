@@ -49,3 +49,4 @@ src/published_notes/*.json
 /deno.lock
 /test-backspace-fix.html
 /settings.json
+/:memory:.ses
