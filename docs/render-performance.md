@@ -18,7 +18,7 @@ Audit identified key bottlenecks in the rendering pipeline. Optimizations organi
   - Location: `src/index.js:1765-1785`
   - Problem: Full `marked.parse` + synchronous `hljs.highlight` runs per keystroke when preview active. No throttle.
   - Fix: Add 200ms debounce so preview only re-renders after typing pauses. Cache last result; return cached HTML immediately, re-parse in background on trailing edge.
-  - Status: **DONE** — notes > `PREVIEW_DEBOUNCE_THRESHOLD` (5000 chars) return cached HTML and re-render after 200ms pause. Cache invalidated when switching notes.
+  - Status: **DONE** — notes > `PREVIEW_DEBOUNCE_THRESHOLD` (5000 chars) return cached HTML and re-render after 200ms pause. Cache invalidated when switching notes. **Correction (2026-12-23):** this debounce never activated; replaced, see `docs/editor_lag_baseline.md`.
 
 - [x] **T2. Adaptive editor options for long notes**
   - Location: `src/index.js:1737-1985`

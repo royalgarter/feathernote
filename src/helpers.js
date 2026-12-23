@@ -58,7 +58,10 @@ const loadScript = (src, id) => {
 		script.id = id;
 		script.async = true;
 		script.onload = resolve;
-		script.onerror = reject;
+		script.onerror = (error) => {
+			script.remove(); // a leftover tag would make a retry look loaded
+			reject(error);
+		};
 		document.head.appendChild(script);
 	});
 };
@@ -72,7 +75,10 @@ const loadStyle = (href, id) => {
 		link.id = id;
 		link.rel = 'stylesheet';
 		link.onload = resolve;
-		link.onerror = reject;
+		link.onerror = (error) => {
+			link.remove();
+			reject(error);
+		};
 		document.head.appendChild(link);
 	});
 };
@@ -105,6 +111,49 @@ const ensureGDrive = _loadOnce(async () => {
 	if (_GLOBAL.google?.accounts?.oauth2) _GLOBAL.gisLoaded();
 	await loadScript('https://apis.google.com/js/api.js', 'gapi-js');
 	_GLOBAL.gapiLoaded();
+});
+
+// --- Lazy editor loading ---
+const CDN = 'https://cdn.jsdelivr.net'; // keep these URLs in sync with urlsToCache in serviceworker.js
+const runWhenIdle = (callback) => (typeof requestIdleCallback === 'function' ? requestIdleCallback(callback, { timeout: 5000 }) : setTimeout(callback, 1500));
+
+// All the editor needs to open
+const ensureEasyMDE = _loadOnce(() => Promise.all([
+	loadStyle(CDN + '/npm/easymde@2.21.0/dist/easymde.min.css', 'easymde-css'),
+	loadScript(CDN + '/npm/easymde@2.21.0/dist/easymde.min.js', 'easymde-js'),
+]));
+
+// Math, code highlighting and marked itself: only for previews of notes that use them, and for sharing
+const needsPreviewLibs = (text) => text.includes('$$') || /\$[^\n]+\$/.test(text) || text.includes('```mermaid');
+const ensurePreviewLibs = _loadOnce(async () => {
+	await Promise.all([
+		loadScript(CDN + '/npm/marked@16.4.0/lib/marked.umd.min.js', 'marked-js'),
+		loadStyle(CDN + '/npm/katex@0.16.23/dist/katex.min.css', 'katex-css'),
+		loadScript(CDN + '/npm/katex@0.16.23/dist/katex.min.js', 'katex-js'),
+		loadStyle(CDN + '/gh/highlightjs/cdn-release@11.11.1/build/styles/default.min.css', 'highlight-css'),
+		loadScript(CDN + '/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js', 'highlight-js'),
+	]);
+	await Promise.all([
+		loadScript(CDN + '/npm/marked-katex-extension@5.1.5/lib/index.umd.min.js', 'marked-katex-js'),
+		loadScript(CDN + '/npm/marked-highlight@2.2.2/lib/index.umd.min.js', 'marked-highlight-js'),
+	]);
+	marked.use(markedKatex({ throwOnError: false, nonStandard: true }));
+	marked.use(markedHighlight.markedHighlight({
+		emptyLangClass: 'hljs',
+		langPrefix: 'hljs language-',
+		highlight(code, lang) {
+			if (lang === 'mermaid') return code; // handled by mermaid.run() post-render
+			const language = hljs.getLanguage(lang) ? lang : 'plaintext';
+			return hljs.highlight(code, { language }).value;
+		},
+	}));
+	marked.initedKatex = true;
+});
+
+// 745 KB compressed: only when a preview contains a diagram
+const ensureMermaid = _loadOnce(async () => {
+	await loadScript(CDN + '/npm/mermaid@11/dist/mermaid.min.js', 'mermaid-js');
+	mermaid.initialize({ startOnLoad: false, theme: 'default' });
 });
 
 // --- Crypto Helpers ---
@@ -1559,8 +1608,20 @@ const NOTE_DATE_FORMAT = new Intl.DateTimeFormat(undefined, {
 
 const easyMDEqueryPreviewCheckbox = '.EasyMDEContainer .editor-preview input';
 
-const PREVIEW_DEBOUNCE_THRESHOLD = 5000; // Note chars above which previewRender is debounced
+const PREVIEW_DEBOUNCE_THRESHOLD = 5000; // Note chars above which the side-by-side preview is debounced
+const PREVIEW_DEBOUNCE_MS = 300; // Typing pause before a long side-by-side preview re-renders
 const EDITOR_LONG_NOTE_THRESHOLD = 50000; // Note chars above which editor perf options are reduced
+const WORD_COUNT_DEBOUNCE_MS = 500; // Typing pause before the editor status bar recounts words
+const WORD_REGEX = /[a-zA-Z0-9_\u00A0-\u02AF\u0300-\u036F\u0392-\u03c9\u0410-\u04F9\u1E00-\u1EFF]+|[\u4E00-\u9FFF\u3400-\u4dbf\uf900-\ufaff\u3040-\u309f\uac00-\ud7af]+/g; // EasyMDE's pattern plus combining marks and Vietnamese letters
+
+// Like EasyMDE's own counter, each CJK character counts as one word
+const countWords = (text) => (text.match(WORD_REGEX) || [])
+	.reduce((total, word) => total + (word.charCodeAt(0) >= 0x4E00 ? word.length : 1), 0);
+
+// Same pattern EasyMDE uses to find external links
+const EXTERNAL_ANCHOR_REGEX = /(<a.*?https?:\/\/.*?[^a]>)+?/g;
+const addBlankTargetToLinks = (html) => html.replace(EXTERNAL_ANCHOR_REGEX,
+	(anchor) => anchor.includes('target=') ? anchor : anchor.replace(/>$/, ' target="_blank">'));
 
 function easyMDEreplaceNth(haystack, searchRegex, replace, index){
 	console.log('easyMDEreplaceNth', haystack.length, searchRegex, replace, index)

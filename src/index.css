@@ -228,6 +228,14 @@
 	margin: 0.5rem 0rem;
 }
 
+/* Skip layout of off-screen paragraphs so long previews open fast. Paragraphs with media or math stay out:
+   this clips anything wider than the paragraph. */
+.EasyMDEContainer .editor-preview > p:not(:has(img, svg, video, iframe, .katex)) {
+	content-visibility: auto;
+	contain-intrinsic-size: auto 3rem;
+	overflow-wrap: anywhere;
+}
+
 .EasyMDEContainer .editor-preview hr {
 	margin: 1rem 0rem;
 }

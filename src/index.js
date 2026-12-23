@@ -10,6 +10,18 @@ const BODY_WIDTH_OPTIONS = [{ value: 'full', label: 'Full' }, { value: '6xl', la
 const BODY_WIDTH_CLASSES = { full: 'max-w-full', '6xl': 'md:max-w-6xl', '2xl': 'md:max-w-2xl' }; // caps apply on desktop only
 const ALL_TAGS_MEMO = { notes: null, length: -1, result: [] };
 let _searchDebounceTimer = null;
+let _wordCountTimer = null;
+let _previewTimer = null;
+let _previewText = null; // Markdown currently shown in the preview pane
+
+// EasyMDE's built-in "words" item recounts the whole note on every editor update; count once typing pauses instead.
+const scheduleWordCount = (el) => {
+	clearTimeout(_wordCountTimer);
+	_wordCountTimer = setTimeout(() => {
+		if (!el.isConnected || !window.easyMDEInstance) return;
+		el.textContent = countWords(window.easyMDEInstance.value());
+	}, WORD_COUNT_DEBOUNCE_MS);
+};
 
 document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 	GOOGLE_CLIENT_ID: document.querySelector('head meta[name="GOOGLE_CLIENT_ID"]').content || '',
@@ -75,6 +87,7 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 
 	// --- Note Editor Data ---
 	easyMDEIniting: false,
+	isEditorLibLoaded: false, // hides the plain textarea when EasyMDE can replace it right away
 	editorAutosaveIntervalId: null,
 	liveSyncEnabled: localStorage.getItem('feathernote-live-sync') !== 'false',
 	liveSyncIntervalId: null,
@@ -373,10 +386,11 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 		}
 
 		// MiniSearch init (synchronous, cheap)
-		this.miniSearch = window.MiniSearch ? new MiniSearch({
+		// __v_skip keeps Alpine from wrapping the index in reactive proxies: through them, indexing 500 notes froze a phone for seconds
+		this.miniSearch = window.MiniSearch ? Object.assign(new MiniSearch({
 			fields: ['title', 'content', 'tags'],
 			storeFields: ['id', 'title', 'content', 'createdAt', 'updatedAt', 'reminder', 'tags']
-		}) : null;
+		}), { __v_skip: true }) : null;
 
 		// Process shared content from URL params FIRST (before any async work) — fastest path
 		this.processSharedContent();
@@ -443,6 +457,9 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 		} else {
 			setTimeout(runStartupSync, 1500);
 		}
+
+		// Fetch the editor before the first note is opened
+		if (!navigator.connection?.saveData) runWhenIdle(() => ensureEasyMDE().catch(() => {}));
 
 		this.syncIntervalId = setInterval(() => {
 			this.runFastS3StartupSync();
@@ -1287,7 +1304,7 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 			if (this.miniSearch) {
 				this._indexedNoteSig = this._indexedNoteSig || new Map();
 				const currentIds = new Set();
-				for (const note of this.notes) {
+				for (const note of uniqueNotes) { // the plain array: reading this.notes goes through Alpine's proxies
 					currentIds.add(note.id);
 					const sig = (note.title || '') + (note.content || '');
 					if (this._indexedNoteSig.get(note.id) !== sig) {
@@ -1297,7 +1314,8 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 				}
 				for (const id of this._indexedNoteSig.keys()) {
 					if (!currentIds.has(id)) {
-						this.miniSearch.remove(id);
+						// DEPRECATED: this.miniSearch.remove(id); // remove() needs the whole note and throws on an id
+						if (this.miniSearch.has(id)) this.miniSearch.discard(id);
 						this._indexedNoteSig.delete(id);
 					}
 				}
@@ -1431,12 +1449,15 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 			return;
 		}
 
-		const noteToRestore = this.deletedNotesStack.pop();
+		// DEPRECATED: const noteToRestore = this.deletedNotesStack.pop(); // IndexedDB cannot store Alpine's proxies, so undo failed
+		const noteToRestore = JSON.parse(JSON.stringify(this.deletedNotesStack.pop()));
 		if (!noteToRestore) return;
 
 		// Add back to local state and DB
 		this.notes.unshift(noteToRestore);
 		await addNoteDB(noteToRestore);
+		if (this.miniSearch && !this.miniSearch.has(noteToRestore.id)) this.miniSearch.add(noteToRestore);
+		(this._indexedNoteSig = this._indexedNoteSig || new Map()).set(noteToRestore.id, (noteToRestore.title || '') + (noteToRestore.content || ''));
 		this.updateNotesCache();
 
 		// Remove from the S3 deletion queue
@@ -1484,7 +1505,8 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 
 			// Remove from UI
 			this.notes = this.notes.filter((note) => note.id !== id);
-			this.miniSearch?.remove(id);
+			// DEPRECATED: this.miniSearch?.remove(id); // threw on an id, so the deletion was never queued for sync
+			if (this.miniSearch?.has(id)) this.miniSearch.discard(id);
 			this._indexedNoteSig?.delete(id);
 			this.updateNotesCache();
 
@@ -2074,28 +2096,11 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 	},
 
 	async prepareEasyMDE(id, options={}) {
-		if (!window.EasyMDE || !window.marked) {
+		// DEPRECATED: loading everything here before showing the editor; see ensureEasyMDE(), ensurePreviewLibs() and ensureMermaid() in helpers.js
+		if (!window.EasyMDE) {
 			this.easyMDEIniting = true;
 			try {
-				await Promise.all([
-					loadStyle('//cdn.jsdelivr.net/npm/easymde/dist/easymde.min.css', 'easymde-css'),
-					loadScript('//cdn.jsdelivr.net/npm/easymde/dist/easymde.min.js', 'easymde-js'),
-					loadScript('//cdn.jsdelivr.net/npm/marked@16.4.0/lib/marked.umd.min.js', 'marked-js'),
-
-					loadStyle('//cdn.jsdelivr.net/npm/katex@0.16.23/dist/katex.min.css', 'katex-css'),
-					loadScript('//cdn.jsdelivr.net/npm/katex@0.16.23/dist/katex.min.js', 'katex-js'),
-					loadStyle('//cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/styles/default.min.css', 'highlight-css'),
-					loadScript('//cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js', 'highlight-js'),
-				]);
-				loadScript('//cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js', 'mermaid-js').then(() => {
-					if (window.mermaid) {
-						mermaid.initialize({ startOnLoad: false, theme: 'default' });
-					}
-				}).catch(e => console.warn('Mermaid library unavailable:', e));
-				await Promise.all([
-					loadScript('//cdn.jsdelivr.net/npm/marked-katex-extension@5.1.5/lib/index.umd.min.js', 'marked-katex-js'),
-					loadScript('//cdn.jsdelivr.net/npm/marked-highlight@2.2.2/lib/index.umd.min.js', 'marked-highlight-js'),
-				]);
+				await ensureEasyMDE();
 			} catch (e) {
 				console.error('Failed to load editor resources', e);
 				this.easyMDEIniting = false;
@@ -2104,25 +2109,14 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 			}
 		}
 
-		if (!window.EasyMDE) return;
+		if (!document.getElementById('note-content')) { // closed while the editor was loading
+			this.easyMDEIniting = false;
+			return;
+		}
 
 		this.noteEditorVisible = false;
 		this.easyMDEIniting = true;
 		try {
-			if (!window.easyMDEInstance && window.marked && window.markedKatex && window.markedHighlight && !marked.initedKatex) {
-				marked.use(markedKatex({throwOnError: false, nonStandard: true}));
-				marked.use(markedHighlight.markedHighlight({
-					emptyLangClass: 'hljs',
-					langPrefix: 'hljs language-',
-					highlight(code, lang, info) {
-						if (lang === 'mermaid') return code; // handled by mermaid.run() post-render
-						const language = hljs.getLanguage(lang) ? lang : 'plaintext';
-						return hljs.highlight(code, { language }).value;
-					}
-				}));
-				marked.initedKatex = true;
-			}
-
 			window.easyMDEInstance = window.easyMDEInstance || new EasyMDE({
 				element: document.getElementById('note-content'),
 				unorderedListStyle: "-",
@@ -2135,6 +2129,9 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 				minHeight: "500px",
 				maxHeight: "70dvh", // bounded height makes CodeMirror scroll inside itself and render only visible lines; unbounded, a 200 KB note rendered every line
 				showIcons: ["code", "table"],
+				// EasyMDE rescans the whole HTML once per link to add target="_blank"; doing it here in one pass leaves it nothing to replace
+				renderingConfig: { sanitizerFunction: addBlankTargetToLinks },
+				status: ["autosave", "lines", { className: "words", defaultValue: scheduleWordCount, onUpdate: scheduleWordCount }, "cursor"],
 				// Autosave to IndexedDB is handled by autosaveCurrentNote(); EasyMDE's copy wrote the whole note to localStorage on every pause and never cleaned up
 				autosave: {
 					enabled: false,
@@ -2154,49 +2151,72 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 					text: "Autosaved: "
 				},
 				// forceSync: true,
-				previewRender: function(plainText) {
+				previewRender: function(plainText, previewEl) {
 					const renderPreview = (text) => {
-						let html = (text.includes('$$') || ~text.search(/\$[^\n]+\$/) || text.includes('```mermaid'))
+						// Without the preview libs (still loading, or offline) fall back to EasyMDE's own renderer
+						let html = needsPreviewLibs(text) && window.marked?.initedKatex
 								? marked.parse(text)
 								: window.easyMDEInstance.markdown(text);
 						html = html.replace(/disabled\=\"\"\s+type\=\"checkbox\"\>/g, 'type="checkbox">');
 						return html;
 					};
 
-					if (plainText.length > PREVIEW_DEBOUNCE_THRESHOLD && typeof window.__previewDebounceTimer !== 'undefined' && window.__previewDebounceCached !== undefined) {
-						// Return last cached render immediately, re-render on pause
-						clearTimeout(window.__previewDebounceTimer);
-						window.__previewDebounceTimer = setTimeout(() => {
-							const previewEl = document.querySelector('.EasyMDEContainer .editor-preview');
-							if (previewEl) {
-								window.__previewDebounceTimer = undefined;
-								window.__previewDebounceCached = renderPreview(plainText);
-								previewEl.innerHTML = window.__previewDebounceCached;
-								document.querySelectorAll(easyMDEqueryPreviewCheckbox).forEach(x => {
-									x.addEventListener('change', easyMDEcheckboxChange);
-								});
-								if (window.mermaid) {
-									mermaid.run({ nodes: previewEl.querySelectorAll('pre code.language-mermaid') });
-								}
-							}
-						}, 200);
-						return window.__previewDebounceCached;
+					const activatePreview = () => {
+						previewEl.querySelectorAll('input').forEach(x => x.addEventListener('change', easyMDEcheckboxChange));
+						const diagrams = previewEl.querySelectorAll('pre code.language-mermaid');
+						if (!diagrams.length) return;
+						ensureMermaid()
+							.then(() => mermaid.run({ nodes: diagrams }))
+							.catch(e => console.warn('Mermaid diagram not rendered:', e));
+					};
+					const renderInto = () => {
+						if (!previewEl.isConnected) return;
+						_previewText = plainText;
+						previewEl.innerHTML = renderPreview(plainText);
+						activatePreview();
+					};
+
+					clearTimeout(_previewTimer);
+
+					// Side-by-side calls this on every editor update, scrolling included. EasyMDE adds the active class
+					// just after the first render, so opening a preview always renders right away. null keeps the current HTML.
+					if (previewEl.classList.contains('editor-preview-active-side')) {
+						if (plainText === _previewText) return null;
+						if (plainText.length > PREVIEW_DEBOUNCE_THRESHOLD) {
+							_previewTimer = setTimeout(renderInto, PREVIEW_DEBOUNCE_MS);
+							return null;
+						}
 					}
 
-					let renderedHTML = renderPreview(plainText);
-					window.__previewDebounceCached = renderedHTML;
+					// DEPRECATED: this debounce never ran (its timer was only set inside this branch) and it targeted the wrong pane when both existed
+					// if (plainText.length > PREVIEW_DEBOUNCE_THRESHOLD && typeof window.__previewDebounceTimer !== 'undefined' && window.__previewDebounceCached !== undefined) {
+					// 	// Return last cached render immediately, re-render on pause
+					// 	clearTimeout(window.__previewDebounceTimer);
+					// 	window.__previewDebounceTimer = setTimeout(() => {
+					// 		const previewEl = document.querySelector('.EasyMDEContainer .editor-preview');
+					// 		if (previewEl) {
+					// 			window.__previewDebounceTimer = undefined;
+					// 			window.__previewDebounceCached = renderPreview(plainText);
+					// 			previewEl.innerHTML = window.__previewDebounceCached;
+					// 			document.querySelectorAll(easyMDEqueryPreviewCheckbox).forEach(x => {
+					// 				x.addEventListener('change', easyMDEcheckboxChange);
+					// 			});
+					// 			if (window.mermaid) {
+					// 				mermaid.run({ nodes: previewEl.querySelectorAll('pre code.language-mermaid') });
+					// 			}
+					// 		}
+					// 	}, 200);
+					// 	return window.__previewDebounceCached;
+					// }
 
-					setTimeout(() => {
-						document.querySelectorAll(easyMDEqueryPreviewCheckbox).forEach(x => {
-							x.addEventListener('change', easyMDEcheckboxChange);
-						});
-						if (window.mermaid) {
-							const previewEl = document.querySelector('.EasyMDEContainer .editor-preview');
-							if (previewEl) mermaid.run({ nodes: previewEl.querySelectorAll('pre code.language-mermaid') });
-						}
-					}, 100);
-
-					return renderedHTML;
+					_previewText = plainText;
+					if (needsPreviewLibs(plainText) && !window.marked?.initedKatex) {
+						ensurePreviewLibs()
+							.then(() => plainText === _previewText && renderInto())
+							.catch(e => console.warn('Preview libraries unavailable:', e));
+					}
+					setTimeout(activatePreview, 100);
+					return renderPreview(plainText);
 				},
 				syncSideBySidePreviewScroll: false,
 				previewImagesInEditor: true, // Disable live preview in editor to test compatibility with Service Worker
@@ -2542,7 +2562,9 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 
 			this.noteEditorVisible = false;
 			this.easyMDEIniting = false;
+			runWhenIdle(() => ensurePreviewLibs().catch(() => {})); // so the first preview or share does not wait
 		} catch (ex) {
+			this.isEditorLibLoaded = false; // show the plain textarea again
 			this.easyMDEIniting = false;
 			this.noteEditorVisible = true;
 			this.showToast({ variant: 'error', title: 'Error', description: 'EasyMDE is not supported' });
@@ -2852,6 +2874,7 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 
 	// --- Note Editor Methods (moved from noteEditor component) ---
 	async loadNoteIntoEditor(noteOrId, options={}) {
+		this.isEditorLibLoaded = !!window.EasyMDE;
 		const isId = typeof noteOrId === 'string';
 		const id = isId ? noteOrId : noteOrId.id;
 
@@ -2892,9 +2915,9 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 			this.noteEditorTags = note.tags ? note.tags.join(', ') : '';
 			this.noteEditorBodyEncoded = note.bodyEncoded !== false;
 
-			// Invalidate the debounced preview cache when switching notes
-			window.__previewDebounceCached = undefined;
-			window.__previewDebounceTimer = undefined;
+			// DEPRECATED: went with the old preview debounce; previewRender now compares the text itself
+			// window.__previewDebounceCached = undefined;
+			// window.__previewDebounceTimer = undefined;
 
 			// Adaptive editor options for very long notes (perf)
 			if (window.easyMDEInstance?.codemirror) {
@@ -3144,6 +3167,7 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 			const credentials = await decryptSettings(encryptedSettings, this.userId);
 			if (credentials && credentials.s3Bucket) {
 				try {
+					await ensurePreviewLibs();
 					let shareHtml = marked.parse(content);
 					const encryptShare = !(confirm("Do you want to encrypt this shared S3 link publish without a password?"));
 					if (encryptShare) {

@@ -184,7 +184,7 @@
 					<div x-show="!noteEditorVisible && easyMDEIniting" class="w-full border p-4">
 						<p>Loading editor...</p>
 					</div>
-					<textarea id="note-content" x-model="noteEditorContent" rows="15" class="mt-1 block w-full border p-2" placeholder="The palest ink is better than the best memory"></textarea>
+					<textarea id="note-content" x-show="!isEditorLibLoaded" x-model="noteEditorContent" rows="15" class="mt-1 block w-full border p-2" placeholder="The palest ink is better than the best memory"></textarea>
 				</div>
 				<div class="mb-4">
 					<label for="note-tags" class="block text-sm font-medium">Tags (comma-separated)</label>
