@@ -1308,6 +1308,7 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 					currentIds.add(note.id);
 					const sig = (note.title || '') + (note.content || '');
 					if (this._indexedNoteSig.get(note.id) !== sig) {
+						if (this.miniSearch.has(note.id)) this.miniSearch.discard(note.id); // add() throws on an id it already has
 						this.miniSearch.add(note);
 						this._indexedNoteSig.set(note.id, sig);
 					}
@@ -1386,7 +1387,12 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 			this.updateAppBadge();
 			// this.miniSearch?.removeAll();
 
-			if (this.miniSearch && !this.miniSearch.has(updatedNote.id)) this.miniSearch.add(updatedNote);
+			// DEPRECATED: if (this.miniSearch && !this.miniSearch.has(updatedNote.id)) this.miniSearch.add(updatedNote); // kept the old text searchable after an edit
+			const isIndexed = this.miniSearch?.has(updatedNote.id);
+			if (this.miniSearch && (!isIndexed || titleChanged || contentChanged || tagsChanged)) {
+				if (isIndexed) this.miniSearch.discard(updatedNote.id);
+				this.miniSearch.add(updatedNote);
+			}
 			(this._indexedNoteSig = this._indexedNoteSig || new Map()).set(updatedNote.id, (updatedNote.title || '') + (updatedNote.content || ''));
 			this.updateNotesCache();
 
