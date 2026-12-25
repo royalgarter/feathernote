@@ -35,6 +35,14 @@ _GLOBAL.gapiLoaded = function() {
 };
 
 /**
+ * Gives gapi the access token. Without it, Drive calls go out unsigned and Google answers 403 "Permission denied on the service."
+ * @param {string|null} token The access token, or null to clear it.
+ */
+function setGapiToken(token) {
+	_GLOBAL.gapi?.client?.setToken(token ? { access_token: token } : null);
+}
+
+/**
  * Initializes the GAPI client.
  */
 async function initializeGapiClient() {
@@ -43,6 +51,7 @@ async function initializeGapiClient() {
 		discoveryDocs: ['https://www.googleapis.com/discovery/v1/apis/drive/v3/rest'],
 	});
 	gapiInited = true;
+	setGapiToken(accessToken); // in case sign-in finished before gapi loaded
 	if (gisInited) checkGdriveSession();
 }
 
@@ -64,6 +73,7 @@ _GLOBAL.gisLoaded = function() {
 		callback: (tokenResponse) => {
 			if (tokenResponse && tokenResponse.access_token) {
 				accessToken = tokenResponse.access_token;
+				setGapiToken(accessToken);
 				localStorage.setItem('gdrive_access_token', accessToken);
 
 				// Fetch user info to verify token and get user details
@@ -119,6 +129,7 @@ function checkGdriveSession() {
 	const savedToken = localStorage.getItem('gdrive_access_token');
 	if (savedToken) {
 		accessToken = savedToken;
+		setGapiToken(accessToken);
 		const appElement = document.querySelector('#main-app');
 		if (!appElement) return;
 		const app = Alpine.$data(appElement);
@@ -311,6 +322,7 @@ _GLOBAL.signOutFromGoogleDrive = function() {
 		google.accounts.oauth2.revoke(accessToken, () => {
 			console.log('Access token revoked.');
 			accessToken = null;
+			setGapiToken(null);
 			appFolderId = null;
 
 			const app = Alpine.$data(document.querySelector('#main-app'));
