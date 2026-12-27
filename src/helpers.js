@@ -476,8 +476,15 @@ const getSharedContentDB = () => performDBOperation(SHARED_CONTENT_STORE, 'reado
 const addSharedContentDB = (item) => performDBOperation(SHARED_CONTENT_STORE, 'readwrite', 'add', item);
 const clearSharedContentDB = () => performDBOperation(SHARED_CONTENT_STORE, 'readwrite', 'clear');
 
+/** Rejection handler that records the provider as failed, then passes the error on. */
+const _markProviderFailed = (failedProviders, provider) => (error) => {
+	if (failedProviders) failedProviders[provider] = true;
+	throw error;
+};
+
 async function syncDeletedNoteIds({deletedNoteIds, credentials, gitCredentials, gdriveStore}) {
 	let remoteLists = [];
+	const failedProviders = {};
 
 	// --- Download Phase ---
 	if (credentials?.secretAccessKey) {
@@ -487,7 +494,10 @@ async function syncDeletedNoteIds({deletedNoteIds, credentials, gitCredentials, 
 		remoteLists.push(await _GLOBAL.downloadDeletedNotesFromGit(gitCredentials));
 	}
 	if (gdriveStore?.connected) {
-		remoteLists.push(await _GLOBAL.downloadDeletedNotesFromGoogleDrive());
+		remoteLists.push(await _GLOBAL.downloadDeletedNotesFromGoogleDrive().catch(() => {
+			failedProviders.gdrive = true;
+			return null;
+		}));
 	}
 	if (credentials?.useDirectIpfs || credentials?.pinataJwt || credentials?.pinataApiKey) {
 		remoteLists.push(await _GLOBAL.downloadDeletedNotesFromIPFS?.(credentials));
@@ -522,7 +532,7 @@ async function syncDeletedNoteIds({deletedNoteIds, credentials, gitCredentials, 
 	// If no remotes configured, nothing to sync
 	if (remoteLists.length === 0) {
 		console.log('No remote providers configured, skipping deleted notes sync.');
-		return { finalIdArray, hasChanged: false };
+		return { finalIdArray, hasChanged: false, failedProviders };
 	}
 
 	// Check if the merged result differs from any remote
@@ -545,8 +555,8 @@ async function syncDeletedNoteIds({deletedNoteIds, credentials, gitCredentials, 
 		if (gitCredentials?.repoUrl) {
 			uploadPromises.push(_GLOBAL.uploadDeletedNotesToGit?.(finalIdArray, gitCredentials));
 		}
-		if (gdriveStore?.connected) {
-			uploadPromises.push(_GLOBAL.uploadDeletedNotesToGoogleDrive?.(finalIdArray));
+		if (gdriveStore?.connected && !failedProviders.gdrive) { // never overwrite a list we could not read
+			uploadPromises.push(_GLOBAL.uploadDeletedNotesToGoogleDrive?.(finalIdArray).catch(_markProviderFailed(failedProviders, 'gdrive')));
 		}
 		if (credentials?.useDirectIpfs || credentials?.pinataJwt || credentials?.pinataApiKey) {
 			uploadPromises.push(_GLOBAL.uploadDeletedNotesToIPFS?.(finalIdArray, credentials));
@@ -556,7 +566,7 @@ async function syncDeletedNoteIds({deletedNoteIds, credentials, gitCredentials, 
 		console.log('Deleted notes list is already in sync. No upload needed.');
 	}
 
-	return { finalIdArray, hasChanged };
+	return { finalIdArray, hasChanged, failedProviders };
 }
 
 async function fetchLatestS3FastSync({ credentials, limit = MAX_FAST_SYNC_NOTES, onProgress }) {
@@ -836,12 +846,18 @@ async function synchronize({notes, deletedNoteIds, isSilent, credentials, nostrP
 		};
 
 		// --- Step 0: Sync Deleted IDs ---
-		const { finalIdArray: effectiveDeletedNoteIds, hasChanged: deletedListChanged } = await syncDeletedNoteIds({deletedNoteIds, credentials, gitCredentials, gdriveStore});
+		const { finalIdArray: effectiveDeletedNoteIds, hasChanged: deletedListChanged, failedProviders: deletedListFailures } = await syncDeletedNoteIds({deletedNoteIds, credentials, gitCredentials, gdriveStore});
 
 		// --- Step 1: Get remote state FIRST ---
 		// Fast S3-only path is handled by the caller for app-open priority.
-		const { mergedNotes: remoteNoteMetadata, s3Ids, gitIds, nostrIds, gdriveIds, ipfsIds, s3Map, gitMap, nostrMap, gdriveMap, ipfsMap, listingSucceeded, failedProviders } = await listNotes({credentials: ipfsCredentials, nostrPrivateKey, nostrRelays, lastSync, gitCredentials, gdriveStore, onProgress});
+		const { mergedNotes: remoteNoteMetadata, s3Ids, gitIds, nostrIds, gdriveIds, ipfsIds, s3Map, gitMap, nostrMap, gdriveMap, ipfsMap, listingSucceeded: allListed, failedProviders } = await listNotes({credentials: ipfsCredentials, nostrPrivateKey, nostrRelays, lastSync, gitCredentials, gdriveStore, onProgress});
 		const remoteMetaMap = new Map(remoteNoteMetadata.map(m => [m.id, m]));
+
+		// A Drive we could not read is not an empty Drive: leave it out of this sync's uploads and deletes,
+		// and do not delete local notes because they look missing remotely.
+		if (deletedListFailures.gdrive) failedProviders.gdrive = true;
+		const listingSucceeded = allListed && !failedProviders.gdrive;
+		const usableGdriveStore = failedProviders.gdrive ? { ...gdriveStore, connected: false } : gdriveStore;
 
 		// Signal list phase completion so the UI can mark providers synced progressively
 		if (typeof onProgress === 'function') {
@@ -921,8 +937,8 @@ async function synchronize({notes, deletedNoteIds, isSilent, credentials, nostrP
 
 		// Upload non-IPFS notes in parallel (they're fast)
 		const nonIpfsUploadPromises = nonIpfsNotesToUpload.map(note => uploadNote({
-			note, credentials: ipfsCredentials, nostrPrivateKey, nostrRelays, gitCredentials, gdriveStore,
-			s3Map, gitMap, nostrMap, gdriveMap, ipfsMap
+			note, credentials: ipfsCredentials, nostrPrivateKey, nostrRelays, gitCredentials, gdriveStore: usableGdriveStore,
+			s3Map, gitMap, nostrMap, gdriveMap, ipfsMap, failedProviders
 		}));
 		
 		// Upload IPFS notes sequentially with yields to prevent UI blocking
@@ -941,8 +957,8 @@ async function synchronize({notes, deletedNoteIds, isSilent, credentials, nostrP
 			for (const note of ipfsNotesToUpload) {
 				try {
 					await uploadNote({
-						note, credentials: ipfsCredentials, nostrPrivateKey, nostrRelays, gitCredentials, gdriveStore,
-						s3Map, gitMap, nostrMap, gdriveMap, ipfsMap
+						note, credentials: ipfsCredentials, nostrPrivateKey, nostrRelays, gitCredentials, gdriveStore: usableGdriveStore,
+						s3Map, gitMap, nostrMap, gdriveMap, ipfsMap, failedProviders
 					});
 					uploadResults.push({ status: 'fulfilled' });
 				} catch (err) {
@@ -956,7 +972,7 @@ async function synchronize({notes, deletedNoteIds, isSilent, credentials, nostrP
 
 		// Signal upload completion so the UI can mark notes synced progressively
 		if (typeof onProgress === 'function') {
-			await onProgress({ type: 'uploaded', uploadedNoteIds: notesToUpload.map(n => n.id) });
+			await onProgress({ type: 'uploaded', uploadedNoteIds: notesToUpload.map(n => n.id), failedProviders });
 		}
 
 		// --- Step 3: Determine which notes to delete from Remotes ---
@@ -973,8 +989,8 @@ async function synchronize({notes, deletedNoteIds, isSilent, credentials, nostrP
 			const remoteMeta = remoteMetaMap.get(noteId);
 			const gdriveMeta = gdriveMap?.get(noteId);
 			return deleteNoteFromRemotes({
-				noteId, credentials, nostrPrivateKey, nostrRelays, gdriveStore, gitCredentials, remoteMeta: gdriveMeta || remoteMeta,
-				skipS3: hasS3
+				noteId, credentials, nostrPrivateKey, nostrRelays, gdriveStore: usableGdriveStore, gitCredentials, remoteMeta: gdriveMeta || remoteMeta,
+				skipS3: hasS3, failedProviders
 			});
 		});
 
@@ -1094,6 +1110,7 @@ async function synchronize({notes, deletedNoteIds, isSilent, credentials, nostrP
 			if (result.status === 'fulfilled' && result.value) {
 				downloadResults.push({ status: 'fulfilled', value: result.value });
 			} else {
+				if (result.status === 'rejected' && otherDownloads[idx].source === 'gdrive') failedProviders.gdrive = true;
 				downloadResults.push({ status: 'rejected', reason: result.reason || new Error('Download failed') });
 			}
 		});
@@ -1149,7 +1166,7 @@ async function synchronize({notes, deletedNoteIds, isSilent, credentials, nostrP
 
 		// Signal download completion so the UI can mark notes synced progressively
 		if (typeof onProgress === 'function') {
-			await onProgress({ type: 'downloaded', downloadedNoteIds: updatedNotes.map(n => n.id) });
+			await onProgress({ type: 'downloaded', downloadedNoteIds: updatedNotes.map(n => n.id), failedProviders });
 		}
 
 		return {
@@ -1160,7 +1177,8 @@ async function synchronize({notes, deletedNoteIds, isSilent, credentials, nostrP
 			updatedNotes, // downloaded notes
 			notesToDeleteLocally,
 			finalRemoteIds: Array.from(remoteNoteIds),
-			effectiveDeletedNoteIds
+			effectiveDeletedNoteIds,
+			failedProviders
 		};
 	} catch (error) {
 		console.error('synchronize error:', error);
@@ -1261,7 +1279,7 @@ async function synchronizeImages({encryptedSettings, userId, nostrPrivateKey, no
 	}
 }
 
-async function uploadNote({note, credentials, nostrPrivateKey, nostrRelays, gitCredentials, gdriveStore, s3Map, gitMap, nostrMap, gdriveMap, ipfsMap}) {
+async function uploadNote({note, credentials, nostrPrivateKey, nostrRelays, gitCredentials, gdriveStore, s3Map, gitMap, nostrMap, gdriveMap, ipfsMap, failedProviders}) {
 	const localDate = new Date(note.updatedAt);
 
 	const shouldUploadToS3 = credentials.secretAccessKey && (!s3Map.has(note.id) || localDate > new Date(s3Map.get(note.id).updatedAt));
@@ -1275,7 +1293,7 @@ async function uploadNote({note, credentials, nostrPrivateKey, nostrRelays, gitC
 		shouldUploadToS3 ? uploadNoteToS3(note, credentials) : null,
 		shouldUploadToNostr ? _GLOBAL.publishNoteToRelays?.(nostrRelays.split(',').map(r => r.trim()), nostrPrivateKey, note) : null,
 		shouldUploadToGit ? _GLOBAL.uploadNoteToGit(note, gitCredentials) : null,
-		shouldUploadToGDrive ? _GLOBAL.uploadNoteToGoogleDrive(note, gdriveMap.get(note.id)) : null,
+		shouldUploadToGDrive ? _GLOBAL.uploadNoteToGoogleDrive(note, gdriveMap.get(note.id)).catch(_markProviderFailed(failedProviders, 'gdrive')) : null,
 	].filter(x => x);
 
 	// Run IPFS separately to avoid blocking with Helia operations
@@ -1488,12 +1506,12 @@ async function listImages({credentials, nostrPrivateKey, nostrRelays}) {
 	return Array.from(mergedImages.values());
 }
 
-async function deleteNoteFromRemotes({noteId, credentials, nostrPrivateKey, nostrRelays, gdriveStore, gitCredentials, remoteMeta, skipS3 = false}) {
+async function deleteNoteFromRemotes({noteId, credentials, nostrPrivateKey, nostrRelays, gdriveStore, gitCredentials, remoteMeta, skipS3 = false, failedProviders}) {
 	const promises = [];
 
 	// Remote deletions
 	if (gdriveStore.connected && typeof _GLOBAL.deleteNoteFromGoogleDrive === 'function') {
-		promises.push(_GLOBAL.deleteNoteFromGoogleDrive(noteId, remoteMeta));
+		promises.push(_GLOBAL.deleteNoteFromGoogleDrive(noteId, remoteMeta).catch(_markProviderFailed(failedProviders, 'gdrive')));
 	}
 
 	if (credentials?.secretAccessKey && !skipS3) {

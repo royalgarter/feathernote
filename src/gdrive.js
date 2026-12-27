@@ -16,6 +16,7 @@ _GLOBAL = _GLOBAL || (typeof window !== 'undefined' ? window : self);
 const GDRIVE_API_KEY = ''; // Placeholder - might not be needed for AppData folder access
 const GDRIVE_SCOPES = 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/userinfo.email openid';
 const APP_FOLDER_NAME = 'FeatherNote';
+const GDRIVE_NO_TOKEN_MESSAGE = 'Google Drive is not signed in.';
 
 let gapiInited = false;
 let gisInited = false;
@@ -266,7 +267,7 @@ async function ensureAppFolder() {
  */
 async function listAllFilesFromGoogleDrive() {
 	try {
-		const rootFolderId = await ensureAppFolder();
+		const rootFolderId = await callDriveApi(ensureAppFolder);
 		let allFiles = [];
 
 		async function listFolder(folderId) {
@@ -292,12 +293,14 @@ async function listAllFilesFromGoogleDrive() {
 			return files;
 		}
 
-		allFiles = await listFolder(rootFolderId);
+		allFiles = await callDriveApi(() => listFolder(rootFolderId));
 		REMOTE_GOOGLEDRIVE_FILES = allFiles;
 		return allFiles;
 	} catch (err) {
 		console.error("Error listing files recursively:", err);
-		return [];
+		appFolderId = null; // look the folder up again next time, in case it was removed
+		// DEPRECATED: return []; // sync took a failed listing for an empty Drive
+		throw err;
 	}
 }
 
@@ -336,10 +339,11 @@ _GLOBAL.signOutFromGoogleDrive = function() {
 
 /**
  * Lists all notes in Google Drive.
+ * Rejects when Drive cannot be read, so sync can tell a failure from an empty Drive.
  * @returns {Promise<Array>} List of note metadata { id, updatedAt, source: 'gdrive', fileId }
  */
 _GLOBAL.listNotesInGDrive = async function() {
-	if (!accessToken) return [];
+	if (!accessToken) throw new Error(GDRIVE_NO_TOKEN_MESSAGE);
 	try {
 		const files = await listAllFilesFromGoogleDrive();
 		// Convert to unified metadata format
@@ -353,7 +357,7 @@ _GLOBAL.listNotesInGDrive = async function() {
 			}));
 	} catch (error) {
 		console.error('Error listing GDrive notes:', error);
-		return [];
+		throw error;
 	}
 };
 
@@ -362,19 +366,20 @@ _GLOBAL.listNotesInGDrive = async function() {
  * @returns {Promise<Array>} A promise that resolves with the list of deleted IDs.
  */
 _GLOBAL.downloadDeletedNotesFromGoogleDrive = async function() {
-	if (!accessToken) return { ids: [], updatedAt: '1970-01-01T00:00:00.000Z' };
+	if (!accessToken) throw new Error(GDRIVE_NO_TOKEN_MESSAGE);
+	let body = null;
 	try {
 		// Try to find it in the cache first
 		let file = REMOTE_GOOGLEDRIVE_FILES.find(f => f.name === 'deleted-notes.json');
 		
 		if (!file) {
 			// If not in cache, list root folder specifically
-			const rootFolderId = await ensureAppFolder();
-			const response = await gapi.client.drive.files.list({
+			const rootFolderId = await callDriveApi(ensureAppFolder);
+			const response = await callDriveApi(() => gapi.client.drive.files.list({
 				q: `name = 'deleted-notes.json' and '${rootFolderId}' in parents and trashed = false`,
 				fields: 'files(id, name, modifiedTime)', // Request modifiedTime
 				spaces: 'drive',
-			});
+			}));
 			if (response.result.files && response.result.files.length > 0) {
 				file = response.result.files[0];
 			}
@@ -382,13 +387,14 @@ _GLOBAL.downloadDeletedNotesFromGoogleDrive = async function() {
 
 		if (!file) return { ids: [], updatedAt: '1970-01-01T00:00:00.000Z' };
 
-		const response = await gapi.client.drive.files.get({
+		const response = await callDriveApi(() => gapi.client.drive.files.get({
 			fileId: file.id,
 			alt: 'media'
-		});
+		}));
 
-		if (response.body) {
-			const data = YAML.parse(response.body);
+		body = response.body;
+		if (body) {
+			const data = YAML.parse(body);
 			return {
 				ids: data.ids || [],
 				updatedAt: data.updatedAt || new Date(file.modifiedTime).toISOString()
@@ -396,6 +402,7 @@ _GLOBAL.downloadDeletedNotesFromGoogleDrive = async function() {
 		}
 	} catch (err) {
 		console.error('Error downloading deleted-notes.json from GDrive:', err);
+		if (!body) throw err; // Drive failed; an unreadable file still counts as an empty list
 	}
 	return { ids: [], updatedAt: '1970-01-01T00:00:00.000Z' };
 };
@@ -405,7 +412,7 @@ _GLOBAL.downloadDeletedNotesFromGoogleDrive = async function() {
  * @param {Array} deletedIds The list of deleted note IDs.
  */
 _GLOBAL.uploadDeletedNotesToGoogleDrive = async function(deletedIds) {
-	if (!accessToken) return;
+	if (!accessToken) throw new Error(GDRIVE_NO_TOKEN_MESSAGE);
 
 	try {
 		const rootFolderId = await ensureAppFolder();
@@ -459,6 +466,7 @@ _GLOBAL.uploadDeletedNotesToGoogleDrive = async function(deletedIds) {
 		});
 	} catch (err) {
 		console.error('Error uploading deleted-notes.json to GDrive:', err);
+		throw err;
 	}
 };
 
@@ -470,10 +478,10 @@ _GLOBAL.uploadDeletedNotesToGoogleDrive = async function(deletedIds) {
  */
 _GLOBAL.downloadNoteFromGDrive = async function(fileId, noteId) {
 	try {
-		const response = await gapi.client.drive.files.get({
+		const response = await callDriveApi(() => gapi.client.drive.files.get({
 			fileId: fileId,
 			alt: 'media'
-		});
+		}));
 
 		// Verification: Ensure the downloaded data is valid
 		if (!response.body || response.body === "{}") {
@@ -493,7 +501,7 @@ _GLOBAL.downloadNoteFromGDrive = async function(fileId, noteId) {
 		return { ...noteData, id: noteId };
 	} catch (err) {
 		console.error(`Error downloading file ${fileId} for note ${noteId}:`, err);
-		return null;
+		throw err;
 	}
 };
 
@@ -503,7 +511,7 @@ _GLOBAL.downloadNoteFromGDrive = async function(fileId, noteId) {
  * @param {Object} remoteMeta Metadata of the remote note (optional).
  */
 _GLOBAL.uploadNoteToGoogleDrive = async function(note, remoteMeta = null) {
-	if (!accessToken) return;
+	if (!accessToken) throw new Error(GDRIVE_NO_TOKEN_MESSAGE);
 
 	const noteId = note.id;
 	const boundary = '-------314159265358979323846';
@@ -537,7 +545,7 @@ _GLOBAL.uploadNoteToGoogleDrive = async function(note, remoteMeta = null) {
 		metadata.parents = [folderId];
 	} catch (e) {
 		console.error("Could not get parent folder hierarchy:", e);
-		return;
+		throw e;
 	}
 
 	const multipartRequestBody =
@@ -566,6 +574,7 @@ _GLOBAL.uploadNoteToGoogleDrive = async function(note, remoteMeta = null) {
 		// console.log(`Successfully uploaded note ${noteId} to GDrive in ${relPath}`);
 	} catch (err) {
 		console.error(`Error uploading note ${noteId} to GDrive:`, err);
+		throw err;
 	}
 };
 
@@ -575,7 +584,7 @@ _GLOBAL.uploadNoteToGoogleDrive = async function(note, remoteMeta = null) {
  * @param {Object} remoteMeta Metadata of the remote note (optional).
  */
 _GLOBAL.deleteNoteFromGoogleDrive = async function(noteId, remoteMeta = null) {
-	if (!accessToken) return;
+	if (!accessToken) throw new Error(GDRIVE_NO_TOKEN_MESSAGE);
 
 	let fileId = remoteMeta?.fileId;
 

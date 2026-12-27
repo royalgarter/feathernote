@@ -1819,11 +1819,11 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 					}
 				} else if (progress.type === 'uploaded') {
 					for (const p of enabledProviders) {
-						this.markProviderStatus(p, 'ok', progress.uploadedNoteIds || []);
+						if (!progress.failedProviders?.[p]) this.markProviderStatus(p, 'ok', progress.uploadedNoteIds || []);
 					}
 				} else if (progress.type === 'downloaded') {
 					for (const p of enabledProviders) {
-						this.markProviderStatus(p, 'ok', progress.downloadedNoteIds || []);
+						if (!progress.failedProviders?.[p]) this.markProviderStatus(p, 'ok', progress.downloadedNoteIds || []);
 					}
 				}
 			};
@@ -1896,8 +1896,13 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 				this.lastSync = new Date().toISOString();
 				localStorage.setItem('feathernote-lastSync', this.lastSync);
 
+				const isDriveFailed = !!result.failedProviders?.gdrive;
+				if (isDriveFailed && this.gdriveStore.connected) this.markProviderStatus('gdrive', 'error', null);
+
 				// Update hash if it was a full sync
-				if (!effectiveNotes) {
+				if (isDriveFailed) {
+					this.lastSyncHash = null; // so the next sync tries Drive again instead of skipping
+				} else if (!effectiveNotes) {
 					this.lastSyncHash = await calculateStateHash();
 				}
 
@@ -1930,7 +1935,9 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 					console.log('syncNotes: S3 not configured or userId missing, skipping image sync.');
 				}
 
-				if (!isSilent) {
+				if (!isSilent && isDriveFailed) {
+					this.showToast({ variant: 'error', title: 'Incomplete Sync', description: 'Google Drive could not be synced. Your notes are safe on this device, and the next sync will try again.' });
+				} else if (!isSilent) {
 					let syncDescription = `Synced: ${result.uploadedCount || 0} up, ${downloadedCount} down, ${result.deletedCount || 0} rm.`;
 					this.showToast({ title: 'Sync Successful', description: syncDescription });
 				}
