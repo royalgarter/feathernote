@@ -68,8 +68,9 @@ const getLocalIndex = async (rootCid, timeoutMs = 10000) => {
 		const { CID } = await import('https://cdn.jsdelivr.net/npm/multiformats/cid/+esm');
 		return await heliaJson.get(CID.parse(rootCid));
 	} catch (err) {
-		console.warn('IPFS: Failed to fetch index, returning empty.', err);
-		return { version: 1, updatedAt: new Date().toISOString(), notes: {}, deletedNoteIds: [] };
+		// DEPRECATED: returned an empty index, which looked like an empty account and could then overwrite the real one
+		console.warn('IPFS: Failed to fetch index.', err);
+		throw err;
 	}
 };
 
@@ -145,6 +146,7 @@ const deleteDeletedNotesFromIPFS = async (creds) => {
 
 const uploadNoteToIPFS = async (note, creds, timeoutMs = 30000) => {
 	const useDirect = creds.useDirectIpfs !== false;
+	let directError = null;
 	if (useDirect) {
 		try {
 			console.log(`IPFS: Direct upload for note ${note.id}`);
@@ -166,11 +168,15 @@ const uploadNoteToIPFS = async (note, creds, timeoutMs = 30000) => {
 			if (window.updateIpfsRootCid) await window.updateIpfsRootCid(newRootCid.toString());
 			return;
 		} catch (err) {
+			directError = err;
 			console.error('IPFS: Direct upload failed, checking Pinata fallback...', err);
 		}
 	}
 
-	if (!creds?.pinataJwt && !creds?.pinataApiKey) return;
+	if (!creds?.pinataJwt && !creds?.pinataApiKey) {
+		if (directError) throw directError;
+		return;
+	}
 
 	const url = `${PINATA_API_BASE}/pinning/pinJSONToIPFS`;
 	const body = {
@@ -193,10 +199,9 @@ const uploadNoteToIPFS = async (note, creds, timeoutMs = 30000) => {
 		});
 		clearTimeout(timeoutId);
 
-		if (response.ok) {
-			const data = await response.json();
-			console.log(`IPFS: Uploaded note ${note.id} to Pinata CID ${data.IpfsHash}`);
-		}
+		if (!response.ok) throw new Error(`Pinata upload failed: ${response.status}`);
+		const data = await response.json();
+		console.log(`IPFS: Uploaded note ${note.id} to Pinata CID ${data.IpfsHash}`);
 	} catch (err) {
 		clearTimeout(timeoutId);
 		if (err.name === 'AbortError') {
@@ -204,11 +209,13 @@ const uploadNoteToIPFS = async (note, creds, timeoutMs = 30000) => {
 		} else {
 			console.error('IPFS: Pinata upload failed:', err);
 		}
+		throw err;
 	}
 };
 
 const listNotesInIPFS = async (creds, timeoutMs = 15000) => {
 	const useDirect = creds.useDirectIpfs !== false;
+	let directError = null;
 	if (useDirect) {
 		try {
 			const index = await getLocalIndex(creds.ipfsRootCid, timeoutMs);
@@ -216,11 +223,15 @@ const listNotesInIPFS = async (creds, timeoutMs = 15000) => {
 				id: id, cid: meta.cid, updatedAt: meta.updatedAt, source: 'ipfs'
 			}));
 		} catch (err) {
+			directError = err;
 			console.error('IPFS: Direct listing failed, checking Pinata fallback...', err);
 		}
 	}
 
-	if (!creds?.pinataJwt && !creds?.pinataApiKey) return [];
+	if (!creds?.pinataJwt && !creds?.pinataApiKey) {
+		if (directError) throw directError;
+		return [];
+	}
 
 	const controller = new AbortController();
 	const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
@@ -233,7 +244,7 @@ const listNotesInIPFS = async (creds, timeoutMs = 15000) => {
 		const response = await fetch(url, { headers: getPinataHeaders(creds), signal: controller.signal });
 		clearTimeout(timeoutId);
 
-		if (!response.ok) return [];
+		if (!response.ok) throw new Error(`Pinata list failed: ${response.status}`);
 		const data = await response.json();
 		return data.rows.map(row => ({
 			id: row.metadata.keyvalues.noteId,
@@ -244,7 +255,7 @@ const listNotesInIPFS = async (creds, timeoutMs = 15000) => {
 	} catch (err) {
 		clearTimeout(timeoutId);
 		console.error('IPFS: Pinata list failed:', err);
-		return [];
+		throw err;
 	}
 };
 
@@ -286,6 +297,7 @@ const downloadNoteFromIPFS = async (noteMeta, creds, timeoutMs = 30000) => {
 
 const deleteNoteFromIPFS = async (noteId, creds, timeoutMs = 15000) => {
 	const useDirect = creds.useDirectIpfs !== false;
+	let directError = null;
 	if (useDirect) {
 		try {
 			await initHelia();
@@ -302,11 +314,15 @@ const deleteNoteFromIPFS = async (noteId, creds, timeoutMs = 15000) => {
 			}
 			return;
 		} catch (err) {
+			directError = err;
 			console.error('IPFS: Direct delete failed.', err);
 		}
 	}
 
-	if (!creds?.pinataJwt && !creds?.pinataApiKey) return;
+	if (!creds?.pinataJwt && !creds?.pinataApiKey) {
+		if (directError) throw directError;
+		return;
+	}
 
 	const controller = new AbortController();
 	const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
@@ -319,16 +335,17 @@ const deleteNoteFromIPFS = async (noteId, creds, timeoutMs = 15000) => {
 		const listResponse = await fetch(listUrl, { headers: getPinataHeaders(creds), signal: controller.signal });
 		clearTimeout(timeoutId);
 
-		if (listResponse.ok) {
-			const data = await listResponse.json();
-			for (const row of data.rows) {
-				const unpinUrl = `${PINATA_API_BASE}/pinning/unpin/${row.ipfs_pin_hash}`;
-				await fetch(unpinUrl, { method: 'DELETE', headers: getPinataHeaders(creds) });
-			}
+		if (!listResponse.ok) throw new Error(`Pinata list failed: ${listResponse.status}`);
+		const data = await listResponse.json();
+		for (const row of data.rows) {
+			const unpinUrl = `${PINATA_API_BASE}/pinning/unpin/${row.ipfs_pin_hash}`;
+			const unpinResponse = await fetch(unpinUrl, { method: 'DELETE', headers: getPinataHeaders(creds) });
+			if (!unpinResponse.ok) throw new Error(`Pinata unpin failed: ${unpinResponse.status}`);
 		}
 	} catch (err) {
 		clearTimeout(timeoutId);
 		console.error('IPFS: Pinata delete failed:', err);
+		throw err;
 	}
 };
 
@@ -376,16 +393,19 @@ const uploadDeletedNotesToIPFS = async (deletedIds, creds, timeoutMs = 15000) =>
 
 const downloadDeletedNotesFromIPFS = async (creds, timeoutMs = 15000) => {
 	const useDirect = creds.useDirectIpfs !== false;
+	let directError = null;
 	if (useDirect) {
 		try {
 			await initHelia();
 			const index = await getLocalIndex(creds.ipfsRootCid);
 			return { ids: index.deletedNoteIds || [], updatedAt: index.updatedAt };
 		} catch (err) {
+			directError = err;
 			console.error('IPFS: Direct download deleted notes failed.', err);
 		}
 	}
 
+	if (directError && !creds?.pinataJwt && !creds?.pinataApiKey) throw directError;
 	if (!creds?.pinataJwt && !creds?.pinataApiKey) return { ids: [], updatedAt: '1970-01-01T00:00:00.000Z' };
 
 	const controller = new AbortController();
@@ -399,24 +419,25 @@ const downloadDeletedNotesFromIPFS = async (creds, timeoutMs = 15000) => {
 		const listResponse = await fetch(listUrl, { headers: getPinataHeaders(creds), signal: controller.signal });
 		clearTimeout(timeoutId);
 
-		if (listResponse.ok) {
-			const data = await listResponse.json();
-			if (data.rows.length > 0) {
-				const latest = data.rows[0];
-				const gateway = creds.ipfsGateway || 'https://gateway.pinata.cloud/ipfs/';
+		if (!listResponse.ok) throw new Error(`Pinata list failed: ${listResponse.status}`);
+		const data = await listResponse.json();
+		if (data.rows.length > 0) {
+			const latest = data.rows[0];
+			const gateway = creds.ipfsGateway || 'https://gateway.pinata.cloud/ipfs/';
 
-				const downloadController = new AbortController();
-				const downloadTimeoutId = setTimeout(() => downloadController.abort(), timeoutMs);
+			const downloadController = new AbortController();
+			const downloadTimeoutId = setTimeout(() => downloadController.abort(), timeoutMs);
 
-				const response = await fetch(`${gateway}${latest.ipfs_pin_hash}`, { signal: downloadController.signal });
-				clearTimeout(downloadTimeoutId);
+			const response = await fetch(`${gateway}${latest.ipfs_pin_hash}`, { signal: downloadController.signal });
+			clearTimeout(downloadTimeoutId);
 
-				if (response.ok) return await response.json();
-			}
+			if (!response.ok) throw new Error(`IPFS gateway failed: ${response.status}`);
+			return await response.json();
 		}
 	} catch (err) {
 		clearTimeout(timeoutId);
 		console.error('IPFS: Pinata download deleted notes failed:', err);
+		throw err;
 	}
 	return { ids: [], updatedAt: '1970-01-01T00:00:00.000Z' };
 };

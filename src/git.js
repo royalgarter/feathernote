@@ -148,6 +148,7 @@ const createMarkdownContent = (note) => {
 // --- Exported Functions ---
 // Explicitly attach to window to ensure global availability across scripts
 
+// Resolves to { pullFailed: true } when only the local, possibly outdated, copy could be used
 _GLOBAL.initGit = async (creds) => {
     if (!creds.repoUrl) return;
 
@@ -206,6 +207,7 @@ _GLOBAL.initGit = async (creds) => {
         } catch (e) {
             console.warn('Git pull failed (might be offline or conflict), continuing with local state:', e);
             // We continue. Synchronization will happen against local FS state.
+            return { pullFailed: true };
         }
     }
 };
@@ -213,11 +215,8 @@ _GLOBAL.initGit = async (creds) => {
 _GLOBAL.listNotesInGit = async (creds) => {
     try {
         // Check if dir exists
-        try {
-            await pfs.readdir(GIT_DIR);
-        } catch (e) {
-            return [];
-        }
+        // DEPRECATED: a missing folder returned [], which looked like an empty repository
+        await pfs.readdir(GIT_DIR);
 
         const files = await readdirRecursive(GIT_DIR);
         const notes = [];
@@ -275,7 +274,7 @@ _GLOBAL.listNotesInGit = async (creds) => {
         return notes;
     } catch (err) {
         console.error('GIT: Error listing notes in git:', err);
-        return [];
+        throw err;
     }
 };
 
@@ -446,5 +445,6 @@ _GLOBAL.finishGitSync = async (creds) => {
         } else {
             console.error('GIT: Git Sync Error:', e);
         }
+        throw e;
     }
 };

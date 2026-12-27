@@ -663,8 +663,8 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 			if (this.s3Bucket) allStatus.s3 = { status: defaultStatus };
 			if (this.gdriveStore && this.gdriveStore.connected) allStatus.gdrive = { status: defaultStatus };
 			if (this.gitRepoUrl) allStatus.git = { status: defaultStatus };
-			if (this.useDirectIpfs || this.pinataJwt || this.pinataApiKey) allStatus.ipfs = { status: defaultStatus };
-			if (this.nostrPrivateKey) allStatus.nostr = { status: defaultStatus };
+			if (this.isIpfsActive()) allStatus.ipfs = { status: defaultStatus };
+			if (this.isNostrActive()) allStatus.nostr = { status: defaultStatus };
 			return allStatus;
 		}
 
@@ -674,8 +674,8 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 			if (this.s3Bucket) converted.s3 = allStatus;
 			if (this.gdriveStore && this.gdriveStore.connected) converted.gdrive = allStatus;
 			if (this.gitRepoUrl) converted.git = allStatus;
-			if (this.useDirectIpfs || this.pinataJwt || this.pinataApiKey) converted.ipfs = allStatus;
-			if (this.nostrPrivateKey) converted.nostr = allStatus;
+			if (this.isIpfsActive()) converted.ipfs = allStatus;
+			if (this.isNostrActive()) converted.nostr = allStatus;
 			
 			if (Object.keys(converted).length === 0) {
 				return { s3: allStatus, gdrive: allStatus, git: allStatus, ipfs: allStatus, nostr: allStatus };
@@ -685,13 +685,22 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 		return allStatus;
 	},
 
+	// IPFS and Nostr are switched off for now (scripts disabled in index.html), so do not show their notes as synced
+	isIpfsActive() {
+		return !this.disableIPFS && typeof _GLOBAL.listNotesInIPFS === 'function' && !!(this.useDirectIpfs || this.pinataJwt || this.pinataApiKey);
+	},
+
+	isNostrActive() {
+		return typeof _GLOBAL.fetchAndDecryptEventsFromRelays === 'function' && !!this.nostrPrivateKey;
+	},
+
 	syncProviders() {
 		const providers = [];
 		if (this.s3Bucket) providers.push('s3');
 		if (this.gdriveStore && this.gdriveStore.connected) providers.push('gdrive');
 		if (this.gitRepoUrl) providers.push('git');
-		if (this.useDirectIpfs || this.pinataJwt || this.pinataApiKey) providers.push('ipfs');
-		if (this.nostrPrivateKey) providers.push('nostr');
+		if (this.isIpfsActive()) providers.push('ipfs');
+		if (this.isNostrActive()) providers.push('nostr');
 		return providers;
 	},
 
@@ -1893,24 +1902,36 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 					}
 				}
 
-				this.lastSync = new Date().toISOString();
-				localStorage.setItem('feathernote-lastSync', this.lastSync);
+				const failedProviders = Object.keys(result.failedProviders || {}).filter(p => result.failedProviders[p]);
+				const failedNames = failedProviders.map(p => this.getProviderName(p)).join(', ');
+				for (const p of failedProviders) {
+					if (this.syncProviders().includes(p)) this.markProviderStatus(p, 'error', null);
+				}
 
-				const isDriveFailed = !!result.failedProviders?.gdrive;
-				if (isDriveFailed && this.gdriveStore.connected) this.markProviderStatus('gdrive', 'error', null);
+				// Notes older than lastSync show as synced, so only move it when every provider worked
+				if (!failedNames) {
+					this.lastSync = new Date().toISOString();
+					localStorage.setItem('feathernote-lastSync', this.lastSync);
+				}
 
 				// Update hash if it was a full sync
-				if (isDriveFailed) {
-					this.lastSyncHash = null; // so the next sync tries Drive again instead of skipping
+				if (failedNames) {
+					this.lastSyncHash = null; // so the next sync tries again instead of skipping
 				} else if (!effectiveNotes) {
 					this.lastSyncHash = await calculateStateHash();
 				}
 
 				// After notes are synced, sync images
+				let isImageSyncComplete = true;
 				if (encryptedSettings) {
-					const imageSyncResult = await synchronizeImages({encryptedSettings, userId, nostrPrivateKey: this.nostrPrivateKey, nostrRelays: this.nostrRelays});
+					const imageSyncResult = await synchronizeImages({encryptedSettings, userId, nostrPrivateKey: this.isNostrActive() ? this.nostrPrivateKey : null, nostrRelays: this.nostrRelays});
 					if (imageSyncResult.success) {
-						const { uploadedImageCount, downloadedImageCount, deletedOrphanCount } = imageSyncResult;
+						const { uploadedImageCount, downloadedImageCount, deletedOrphanCount, failedImageCount } = imageSyncResult;
+						if (failedImageCount > 0) {
+							isImageSyncComplete = false;
+							this.lastSyncHash = null; // so the next sync tries these images again
+							if (!isSilent) this.showToast({ variant: 'error', title: 'Incomplete Image Sync', description: `${failedImageCount} image(s) could not be synced. The next sync will try again.` });
+						}
 						if (!isSilent && (uploadedImageCount > 0 || downloadedImageCount > 0 || deletedOrphanCount > 0)) {
 							let description = `${uploadedImageCount} uploaded, ${downloadedImageCount} downloaded.`;
 							if (deletedOrphanCount > 0) {
@@ -1923,6 +1944,8 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 							});
 						}
 					} else {
+						isImageSyncComplete = false;
+						this.lastSyncHash = null;
 						if (!isSilent) {
 							this.showToast({
 								title: 'Image Sync Failed',
@@ -1935,9 +1958,9 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 					console.log('syncNotes: S3 not configured or userId missing, skipping image sync.');
 				}
 
-				if (!isSilent && isDriveFailed) {
-					this.showToast({ variant: 'error', title: 'Incomplete Sync', description: 'Google Drive could not be synced. Your notes are safe on this device, and the next sync will try again.' });
-				} else if (!isSilent) {
+				if (!isSilent && failedNames) {
+					this.showToast({ variant: 'error', title: 'Incomplete Sync', description: `Could not fully sync with: ${failedNames}. Your notes are safe on this device, and the next sync will try again.` });
+				} else if (!isSilent && isImageSyncComplete) {
 					let syncDescription = `Synced: ${result.uploadedCount || 0} up, ${downloadedCount} down, ${result.deletedCount || 0} rm.`;
 					this.showToast({ title: 'Sync Successful', description: syncDescription });
 				}

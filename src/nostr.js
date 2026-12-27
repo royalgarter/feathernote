@@ -39,13 +39,23 @@ function getSkBytes(privateKey) {
 	return hexToBytes(privateKey);
 }
 
+// Publish an event. One relay that accepts it is enough; rejects when none does.
+async function publishToRelays(relays, signedEvent) {
+	const pool = new _GLOBAL.NostrTools.SimplePool();
+	const results = await Promise.allSettled(pool.publish(relays, signedEvent));
+	pool.close(relays);
+	if (!results.some(result => result.status === 'fulfilled')) {
+		throw new Error(`No Nostr relay accepted the event: ${results.map(result => result.reason?.message || result.reason).join(', ')}`);
+	}
+	return signedEvent;
+}
+
 // Publish a PRIVATE (kind 4) note to a list of relays
 async function publishNoteToRelays(relays, privateKey, note) {
 	try {
-		const { finalizeEvent, getPublicKey, nip04, SimplePool } = _GLOBAL.NostrTools;
+		const { finalizeEvent, getPublicKey, nip04 } = _GLOBAL.NostrTools;
 		const sk_bytes = getSkBytes(privateKey);
 		const pk = getPublicKey(sk_bytes);
-		const pool = new SimplePool();
 
 		const encryptedContent = await nip04.encrypt(sk_bytes, pk, JSON.stringify(note));
 
@@ -60,13 +70,10 @@ async function publishNoteToRelays(relays, privateKey, note) {
 
 		const signedEvent = finalizeEvent(eventTemplate, sk_bytes);
 
-		await Promise.all(pool.publish(relays, signedEvent));
-		pool.close(relays);
-
-		return signedEvent;
+		return await publishToRelays(relays, signedEvent);
 	} catch (error) {
 		console.error("Error publishing private note to Nostr relays:", error);
-		return null;
+		throw error;
 	}
 }
 
@@ -131,8 +138,18 @@ async function fetchAndDecryptEventsFromRelays(relays, privateKey) {
 		const decryptedEventsMap = new Map();
 		const pool = new SimplePool();
 
-		return new Promise((resolve) => {
+		// Rejects when no relay answered, so sync can tell unreachable relays from an empty account
+		return await new Promise((resolve, reject) => {
 			let timer, sub;
+			let hasAnswer = false;
+			let closeReasons = null;
+
+			const finish = () => {
+				const isUnanswered = !hasAnswer || closeReasons;
+				done();
+				if (isUnanswered && decryptedEventsMap.size === 0) return reject(new Error(`No answer from Nostr relays${closeReasons ? ': ' + closeReasons.join(', ') : ''}`));
+				resolve(Array.from(decryptedEventsMap.values()));
+			};
 
 			const done = () => {
 				try {
@@ -146,7 +163,14 @@ async function fetchAndDecryptEventsFromRelays(relays, privateKey) {
 				'#p': [pk],
 				authors: [pk],
 			}, {
+				oneose: () => { // every relay answered or failed
+					hasAnswer = true;
+					clearTimeout(timer);
+					timer = setTimeout(finish, 1000);
+				},
+				onclose: (reasons) => { closeReasons = reasons; }, // every relay closed or could not be reached
 				onevent: async (event) => {
+					hasAnswer = true;
 					console.log('got event:', event);
 					try {
 						const decryptedContent = await nip04.decrypt(sk_bytes, event.pubkey, event.content);
@@ -157,29 +181,21 @@ async function fetchAndDecryptEventsFromRelays(relays, privateKey) {
 					}
 
 					clearTimeout(timer);
-					timer = setTimeout(() => {
-						done();
-						resolve(Array.from(decryptedEventsMap.values()));
-					}, 1000); // Wait 1 second after the last event
+					timer = setTimeout(finish, 1000); // Wait 1 second after the last event
 				}
 			});
 
-			timer = setTimeout(() => {
-				done();
-				resolve(Array.from(decryptedEventsMap.values()));
-			}, 3000); // 3 seconds timeout for the whole operation
+			timer = setTimeout(finish, 5000); // longer than the library's 4.4 s connection timeout, so one dead relay is not taken for silence
 		});
 	} catch (error) {
 		console.error("Error fetching and decrypting events from Nostr relays:", error);
-		return [];
+		throw error;
 	}
 }
 
 async function publishNoteDeletionToRelays(relays, privateKey, noteId) {
-	const { finalizeEvent, getPublicKey, SimplePool } = _GLOBAL.NostrTools;
+	const { finalizeEvent } = _GLOBAL.NostrTools;
 	const sk_bytes = getSkBytes(privateKey);
-	const pk = getPublicKey(sk_bytes);
-	const pool = new SimplePool();
 
 	const eventTemplate = {
 		kind: 5,
@@ -192,18 +208,14 @@ async function publishNoteDeletionToRelays(relays, privateKey, noteId) {
 
 	const signedEvent = finalizeEvent(eventTemplate, sk_bytes);
 
-	await Promise.all(pool.publish(relays, signedEvent));
-	pool.close(relays);
-
-	return signedEvent;
+	return await publishToRelays(relays, signedEvent);
 }
 
 async function publishImageToRelays(relays, privateKey, imageRecord) {
 	try {
-		const { finalizeEvent, getPublicKey, nip04, SimplePool } = _GLOBAL.NostrTools;
+		const { finalizeEvent, getPublicKey, nip04 } = _GLOBAL.NostrTools;
 		const sk_bytes = getSkBytes(privateKey);
 		const pk = getPublicKey(sk_bytes);
-		const pool = new SimplePool();
 
 		const encryptedContent = await nip04.encrypt(sk_bytes, pk, JSON.stringify(imageRecord));
 
@@ -218,13 +230,10 @@ async function publishImageToRelays(relays, privateKey, imageRecord) {
 
 		const signedEvent = finalizeEvent(eventTemplate, sk_bytes);
 
-		await Promise.all(pool.publish(relays, signedEvent));
-		pool.close(relays);
-
-		return signedEvent;
+		return await publishToRelays(relays, signedEvent);
 	} catch (error) {
 		console.error("Error publishing image to Nostr relays:", error);
-		return null;
+		throw error;
 	}
 }
 

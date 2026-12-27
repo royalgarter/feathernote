@@ -336,7 +336,9 @@ const deleteNotesFromS3Bulk = async (notesOrIds, creds) => {
 	};
 
 	try {
-		await s3.deleteObjects(params).promise();
+		const result = await s3.deleteObjects(params).promise();
+		const failed = result?.Errors?.[0]; // S3 answers 200 even when it could not delete some objects
+		if (failed) throw Object.assign(new Error(`${failed.Key}: ${failed.Message}`), { code: failed.Code });
 		console.log(`S3 Bulk: Deleted ${keysToDelete.size} objects from S3 successfully.`);
 	} catch (err) {
 		console.error("S3 Bulk Delete Error:", err);

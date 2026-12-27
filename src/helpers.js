@@ -478,29 +478,42 @@ const clearSharedContentDB = () => performDBOperation(SHARED_CONTENT_STORE, 'rea
 
 /** Rejection handler that records the provider as failed, then passes the error on. */
 const _markProviderFailed = (failedProviders, provider) => (error) => {
+	console.error(`Sync: ${provider} failed:`, error);
 	if (failedProviders) failedProviders[provider] = true;
 	throw error;
 };
 
+const _isIpfsConfigured = (credentials) => !!(credentials?.useDirectIpfs || credentials?.pinataJwt || credentials?.pinataApiKey);
+
+/** The provider settings with every failed provider switched off, so the rest of a sync leaves it alone. */
+const _withoutFailedProviders = ({ credentials, nostrPrivateKey, gitCredentials, gdriveStore }, failedProviders) => ({
+	credentials: {
+		...credentials,
+		...(failedProviders.s3 && { secretAccessKey: null }),
+		...(failedProviders.ipfs && { useDirectIpfs: false, pinataJwt: null, pinataApiKey: null }),
+	},
+	nostrPrivateKey: failedProviders.nostr ? null : nostrPrivateKey,
+	gitCredentials: failedProviders.git ? { ...gitCredentials, repoUrl: '' } : gitCredentials,
+	gdriveStore: failedProviders.gdrive ? { ...gdriveStore, connected: false } : gdriveStore,
+});
+
 async function syncDeletedNoteIds({deletedNoteIds, credentials, gitCredentials, gdriveStore}) {
 	let remoteLists = [];
 	const failedProviders = {};
+	const noList = () => null; // the failure is already recorded
 
 	// --- Download Phase ---
 	if (credentials?.secretAccessKey) {
-		remoteLists.push(await _GLOBAL.downloadDeletedNotesFromS3(credentials));
+		remoteLists.push(await _GLOBAL.downloadDeletedNotesFromS3(credentials).catch(_markProviderFailed(failedProviders, 's3')).catch(noList));
 	}
 	if (gitCredentials?.repoUrl) {
-		remoteLists.push(await _GLOBAL.downloadDeletedNotesFromGit(gitCredentials));
+		remoteLists.push(await _GLOBAL.downloadDeletedNotesFromGit(gitCredentials).catch(_markProviderFailed(failedProviders, 'git')).catch(noList));
 	}
 	if (gdriveStore?.connected) {
-		remoteLists.push(await _GLOBAL.downloadDeletedNotesFromGoogleDrive().catch(() => {
-			failedProviders.gdrive = true;
-			return null;
-		}));
+		remoteLists.push(await _GLOBAL.downloadDeletedNotesFromGoogleDrive().catch(_markProviderFailed(failedProviders, 'gdrive')).catch(noList));
 	}
 	if (credentials?.useDirectIpfs || credentials?.pinataJwt || credentials?.pinataApiKey) {
-		remoteLists.push(await _GLOBAL.downloadDeletedNotesFromIPFS?.(credentials));
+		remoteLists.push(await _GLOBAL.downloadDeletedNotesFromIPFS?.(credentials).catch(_markProviderFailed(failedProviders, 'ipfs')).catch(noList));
 	}
 
 	remoteLists = remoteLists.filter(x => x?.ids?.length) // filter to avoid any remote with empty setup for deleted note ids
@@ -549,17 +562,18 @@ async function syncDeletedNoteIds({deletedNoteIds, credentials, gitCredentials, 
 	if (hasChanged) {
 		console.log('Deleted notes list has changed, uploading to all providers.');
 		const uploadPromises = [];
-		if (credentials?.secretAccessKey) {
-			uploadPromises.push(uploadDeletedNotesToS3(finalIdArray, credentials));
+		// Skip failed providers: never overwrite a list we could not read
+		if (credentials?.secretAccessKey && !failedProviders.s3) {
+			uploadPromises.push(uploadDeletedNotesToS3(finalIdArray, credentials).catch(_markProviderFailed(failedProviders, 's3')));
 		}
-		if (gitCredentials?.repoUrl) {
-			uploadPromises.push(_GLOBAL.uploadDeletedNotesToGit?.(finalIdArray, gitCredentials));
+		if (gitCredentials?.repoUrl && !failedProviders.git) {
+			uploadPromises.push(_GLOBAL.uploadDeletedNotesToGit?.(finalIdArray, gitCredentials).catch(_markProviderFailed(failedProviders, 'git')));
 		}
-		if (gdriveStore?.connected && !failedProviders.gdrive) { // never overwrite a list we could not read
+		if (gdriveStore?.connected && !failedProviders.gdrive) {
 			uploadPromises.push(_GLOBAL.uploadDeletedNotesToGoogleDrive?.(finalIdArray).catch(_markProviderFailed(failedProviders, 'gdrive')));
 		}
-		if (credentials?.useDirectIpfs || credentials?.pinataJwt || credentials?.pinataApiKey) {
-			uploadPromises.push(_GLOBAL.uploadDeletedNotesToIPFS?.(finalIdArray, credentials));
+		if (_isIpfsConfigured(credentials) && !failedProviders.ipfs) {
+			uploadPromises.push(_GLOBAL.uploadDeletedNotesToIPFS?.(finalIdArray, credentials).catch(_markProviderFailed(failedProviders, 'ipfs')));
 		}
 		await Promise.allSettled(uploadPromises);
 	} else {
@@ -825,19 +839,22 @@ _GLOBAL.getShareHostTag = getShareHostTag;
 
 async function synchronize({notes, deletedNoteIds, isSilent, credentials, nostrPrivateKey, nostrRelays, gdriveStore, lastSync, gitCredentials, onProgress}) {
 	try {
-		// Load lazily-loaded providers that are enabled
-		if (gitCredentials?.repoUrl) await ensureGit();
-		if (gdriveStore?.connected) await ensureGDrive();
-
-		// Initialize Git if configured
+		// Load lazily-loaded providers that are enabled, and initialize Git.
+		// A provider that fails here is left out of this sync, so it does not stop the others.
+		const setupFailures = {};
+		let isGitStale = false;
 		if (gitCredentials?.repoUrl) {
-			if (typeof _GLOBAL.initGit === 'function') {
-				await _GLOBAL.initGit(gitCredentials);
-			}
+			const setUpGit = async () => {
+				await ensureGit();
+				isGitStale = !!(await _GLOBAL.initGit(gitCredentials))?.pullFailed;
+			};
+			await setUpGit().catch(_markProviderFailed(setupFailures, 'git')).catch(() => {});
 		}
+		if (gdriveStore?.connected) await ensureGDrive().catch(_markProviderFailed(setupFailures, 'gdrive')).catch(() => {});
 
-		// Check if IPFS is disabled
-		const ipfsDisabled = credentials.disableIPFS === true;
+		// Nostr and IPFS scripts are switched off in index.html for now; without them these providers are not part of the sync
+		if (typeof _GLOBAL.fetchAndDecryptEventsFromRelays !== 'function') nostrPrivateKey = null;
+		const ipfsDisabled = credentials.disableIPFS === true || typeof _GLOBAL.listNotesInIPFS !== 'function';
 		const ipfsCredentials = ipfsDisabled ? { ...credentials, useDirectIpfs: false, pinataJwt: null, pinataApiKey: null } : credentials;
 
 		if (!credentials.secretAccessKey && !gitCredentials?.repoUrl && !gdriveStore?.connected && !ipfsCredentials.pinataJwt && !ipfsCredentials.pinataApiKey && !ipfsCredentials.useDirectIpfs) return {
@@ -845,19 +862,21 @@ async function synchronize({notes, deletedNoteIds, isSilent, credentials, nostrP
 			error: 'No sync provider configured (S3, Git, IPFS, or GDrive)',
 		};
 
+		const ready = _withoutFailedProviders({ credentials: ipfsCredentials, nostrPrivateKey, gitCredentials, gdriveStore }, setupFailures);
+
 		// --- Step 0: Sync Deleted IDs ---
-		const { finalIdArray: effectiveDeletedNoteIds, hasChanged: deletedListChanged, failedProviders: deletedListFailures } = await syncDeletedNoteIds({deletedNoteIds, credentials, gitCredentials, gdriveStore});
+		const { finalIdArray: effectiveDeletedNoteIds, hasChanged: deletedListChanged, failedProviders: deletedListFailures } = await syncDeletedNoteIds({deletedNoteIds, ...ready});
 
 		// --- Step 1: Get remote state FIRST ---
 		// Fast S3-only path is handled by the caller for app-open priority.
-		const { mergedNotes: remoteNoteMetadata, s3Ids, gitIds, nostrIds, gdriveIds, ipfsIds, s3Map, gitMap, nostrMap, gdriveMap, ipfsMap, listingSucceeded: allListed, failedProviders } = await listNotes({credentials: ipfsCredentials, nostrPrivateKey, nostrRelays, lastSync, gitCredentials, gdriveStore, onProgress});
+		const { mergedNotes: remoteNoteMetadata, s3Ids, gitIds, nostrIds, gdriveIds, ipfsIds, s3Map, gitMap, nostrMap, gdriveMap, ipfsMap, listingSucceeded: allListed, failedProviders } = await listNotes({...ready, nostrRelays, lastSync, onProgress});
 		const remoteMetaMap = new Map(remoteNoteMetadata.map(m => [m.id, m]));
 
-		// A Drive we could not read is not an empty Drive: leave it out of this sync's uploads and deletes,
+		// A provider we could not read is not an empty provider: leave it out of this sync's uploads and deletes,
 		// and do not delete local notes because they look missing remotely.
-		if (deletedListFailures.gdrive) failedProviders.gdrive = true;
-		const listingSucceeded = allListed && !failedProviders.gdrive;
-		const usableGdriveStore = failedProviders.gdrive ? { ...gdriveStore, connected: false } : gdriveStore;
+		Object.assign(failedProviders, setupFailures, deletedListFailures); // these only hold failures
+		const listingSucceeded = allListed && !isGitStale && !Object.values(failedProviders).some(Boolean);
+		const usable = _withoutFailedProviders(ready, failedProviders);
 
 		// Signal list phase completion so the UI can mark providers synced progressively
 		if (typeof onProgress === 'function') {
@@ -893,23 +912,23 @@ async function synchronize({notes, deletedNoteIds, isSilent, credentials, nostrP
 			// if localDate > remoteDate, it's newer than ALL remotes. 
 			// if localDate == remoteDate, it might still be newer than SOME remotes if they are inconsistent).
 
-			if (gitCredentials?.repoUrl && !failedProviders.git) {
+			if (usable.gitCredentials?.repoUrl) {
 				const gitMeta = gitMap.get(localNote.id);
 				if (!gitMeta || localDate > new Date(gitMeta.updatedAt || gitMeta.createdAt)) return true;
 			}
-			if (credentials.secretAccessKey && !failedProviders.s3) {
+			if (usable.credentials.secretAccessKey) {
 				const s3Meta = s3Map.get(localNote.id);
 				if (!s3Meta || localDate > new Date(s3Meta.updatedAt)) return true;
 			}
-			if (nostrPrivateKey && !failedProviders.nostr) {
+			if (usable.nostrPrivateKey) {
 				const nostrMeta = nostrMap.get(localNote.id);
 				if (!nostrMeta || localDate > new Date(nostrMeta.updatedAt || nostrMeta.createdAt)) return true;
 			}
-			if (gdriveStore?.connected && !failedProviders.gdrive) {
+			if (usable.gdriveStore?.connected) {
 				const gdriveMeta = gdriveMap.get(localNote.id);
 				if (!gdriveMeta || localDate > new Date(gdriveMeta.updatedAt || gdriveMeta.createdAt)) return true;
 			}
-			if ((credentials.pinataJwt || credentials.pinataApiKey) && !failedProviders.ipfs) {
+			if (_isIpfsConfigured(usable.credentials)) {
 				const ipfsMeta = ipfsMap.get(localNote.id);
 				if (!ipfsMeta || localDate > new Date(ipfsMeta.updatedAt)) return true;
 			}
@@ -929,7 +948,7 @@ async function synchronize({notes, deletedNoteIds, isSilent, credentials, nostrP
 		const ipfsNotesToUpload = notesToUpload.filter(note => {
 			const localDate = new Date(note.updatedAt);
 			const ipfsMeta = ipfsMap.get(note.id);
-			return (ipfsCredentials.useDirectIpfs || ipfsCredentials.pinataJwt || ipfsCredentials.pinataApiKey) && 
+			return _isIpfsConfigured(usable.credentials) &&
 				(!ipfsMeta || localDate > new Date(ipfsMeta.updatedAt));
 		});
 		
@@ -937,7 +956,7 @@ async function synchronize({notes, deletedNoteIds, isSilent, credentials, nostrP
 
 		// Upload non-IPFS notes in parallel (they're fast)
 		const nonIpfsUploadPromises = nonIpfsNotesToUpload.map(note => uploadNote({
-			note, credentials: ipfsCredentials, nostrPrivateKey, nostrRelays, gitCredentials, gdriveStore: usableGdriveStore,
+			note, ...usable, nostrRelays,
 			s3Map, gitMap, nostrMap, gdriveMap, ipfsMap, failedProviders
 		}));
 		
@@ -957,7 +976,7 @@ async function synchronize({notes, deletedNoteIds, isSilent, credentials, nostrP
 			for (const note of ipfsNotesToUpload) {
 				try {
 					await uploadNote({
-						note, credentials: ipfsCredentials, nostrPrivateKey, nostrRelays, gitCredentials, gdriveStore: usableGdriveStore,
+						note, ...usable, nostrRelays,
 						s3Map, gitMap, nostrMap, gdriveMap, ipfsMap, failedProviders
 					});
 					uploadResults.push({ status: 'fulfilled' });
@@ -977,11 +996,11 @@ async function synchronize({notes, deletedNoteIds, isSilent, credentials, nostrP
 
 		// --- Step 3: Determine which notes to delete from Remotes ---
 		let s3DeletePromise = Promise.resolve();
-		const hasS3 = !!credentials?.secretAccessKey;
+		const hasS3 = !!usable.credentials.secretAccessKey;
 		if (hasS3 && effectiveDeletedNoteIds.length > 0) {
 			const s3NotesOrIds = effectiveDeletedNoteIds.map(id => remoteMetaMap.get(id) || id);
 			if (typeof _GLOBAL.deleteNotesFromS3Bulk === 'function') {
-				s3DeletePromise = _GLOBAL.deleteNotesFromS3Bulk(s3NotesOrIds, credentials);
+				s3DeletePromise = _GLOBAL.deleteNotesFromS3Bulk(s3NotesOrIds, usable.credentials).catch(_markProviderFailed(failedProviders, 's3'));
 			}
 		}
 
@@ -989,7 +1008,7 @@ async function synchronize({notes, deletedNoteIds, isSilent, credentials, nostrP
 			const remoteMeta = remoteMetaMap.get(noteId);
 			const gdriveMeta = gdriveMap?.get(noteId);
 			return deleteNoteFromRemotes({
-				noteId, credentials, nostrPrivateKey, nostrRelays, gdriveStore: usableGdriveStore, gitCredentials, remoteMeta: gdriveMeta || remoteMeta,
+				noteId, ...usable, nostrRelays, remoteMeta: gdriveMeta || remoteMeta,
 				skipS3: hasS3, failedProviders
 			});
 		});
@@ -1020,10 +1039,10 @@ async function synchronize({notes, deletedNoteIds, isSilent, credentials, nostrP
 		const successfulDeletedCount = successfulDeletedIds.length;
 		
 		// Finish Git Sync (Commit and Push) if configured
-		if (gitCredentials?.repoUrl) {
+		if (usable.gitCredentials?.repoUrl) {
 			if (typeof _GLOBAL.finishGitSync === 'function') {
 				// This will check for staged changes, commit if necessary, and push
-				await _GLOBAL.finishGitSync(gitCredentials);
+				await _GLOBAL.finishGitSync(usable.gitCredentials).catch(_markProviderFailed(failedProviders, 'git')).catch(() => {});
 			}
 		}
 
@@ -1110,7 +1129,8 @@ async function synchronize({notes, deletedNoteIds, isSilent, credentials, nostrP
 			if (result.status === 'fulfilled' && result.value) {
 				downloadResults.push({ status: 'fulfilled', value: result.value });
 			} else {
-				if (result.status === 'rejected' && otherDownloads[idx].source === 'gdrive') failedProviders.gdrive = true;
+				// NoSuchKey means the note was deleted after the listing, which is not a failure
+				if (result.status === 'rejected' && result.reason?.code !== 'NoSuchKey') failedProviders[otherDownloads[idx].source || 's3'] = true;
 				downloadResults.push({ status: 'rejected', reason: result.reason || new Error('Download failed') });
 			}
 		});
@@ -1125,6 +1145,7 @@ async function synchronize({notes, deletedNoteIds, isSilent, credentials, nostrP
 					const result = await promiseTimeout(_GLOBAL.downloadNoteFromIPFS?.(remoteMeta, ipfsCredentials), 30000);
 					downloadResults.push({ status: 'fulfilled', value: result });
 				} catch (err) {
+					failedProviders.ipfs = true;
 					downloadResults.push({ status: 'rejected', reason: err });
 					console.log('Sync IPFS download error:', remoteMeta.id, err.message);
 				}
@@ -1195,6 +1216,7 @@ async function synchronizeImages({encryptedSettings, userId, nostrPrivateKey, no
 
 		// 1. Upload unsynced local images
 		let uploadedImageCount = 0;
+		let failedImageCount = 0;
 		let unsyncedImages = await getUnsyncedImagesDB();
 		for (let image of unsyncedImages) {
 			try {
@@ -1202,6 +1224,7 @@ async function synchronizeImages({encryptedSettings, userId, nostrPrivateKey, no
 				await updateImageDB({ ...image, synced: true });
 				uploadedImageCount++;
 			} catch (uploadError) {
+				failedImageCount++;
 				console.error(`Failed to upload or mark image ${image.id} as synced:`, uploadError);
 			}
 		}
@@ -1234,6 +1257,7 @@ async function synchronizeImages({encryptedSettings, userId, nostrPrivateKey, no
 						downloadedImageCount++;
 					}
 				} catch (downloadError) {
+					failedImageCount++;
 					console.error(`Failed to download image ${imageId}:`, downloadError);
 				}
 			}
@@ -1272,7 +1296,7 @@ async function synchronizeImages({encryptedSettings, userId, nostrPrivateKey, no
 			}
 		}
 
-		return { success: true, uploadedImageCount, downloadedImageCount, deletedOrphanCount };
+		return { success: true, uploadedImageCount, downloadedImageCount, deletedOrphanCount, failedImageCount };
 	} catch (error) {
 		console.error('synchronizeImages error:', error);
 		return { success: false, error: error.message };
@@ -1290,9 +1314,9 @@ async function uploadNote({note, credentials, nostrPrivateKey, nostrRelays, gitC
 
 	// Run non-IPFS operations in parallel (they're fast)
 	const nonIpfsPromises = [
-		shouldUploadToS3 ? uploadNoteToS3(note, credentials) : null,
-		shouldUploadToNostr ? _GLOBAL.publishNoteToRelays?.(nostrRelays.split(',').map(r => r.trim()), nostrPrivateKey, note) : null,
-		shouldUploadToGit ? _GLOBAL.uploadNoteToGit(note, gitCredentials) : null,
+		shouldUploadToS3 ? uploadNoteToS3(note, credentials).catch(_markProviderFailed(failedProviders, 's3')) : null,
+		shouldUploadToNostr ? _GLOBAL.publishNoteToRelays?.(nostrRelays.split(',').map(r => r.trim()), nostrPrivateKey, note)?.catch(_markProviderFailed(failedProviders, 'nostr')) : null,
+		shouldUploadToGit ? _GLOBAL.uploadNoteToGit(note, gitCredentials).catch(_markProviderFailed(failedProviders, 'git')) : null,
 		shouldUploadToGDrive ? _GLOBAL.uploadNoteToGoogleDrive(note, gdriveMap.get(note.id)).catch(_markProviderFailed(failedProviders, 'gdrive')) : null,
 	].filter(x => x);
 
@@ -1303,7 +1327,7 @@ async function uploadNote({note, credentials, nostrPrivateKey, nostrRelays, gitC
 		// Yield to UI before heavy IPFS operation
 		await new Promise(resolve => setTimeout(resolve, 0));
 		// Run IPFS with timeout
-		await promiseTimeout(_GLOBAL.uploadNoteToIPFS(note, credentials), 30000);
+		await promiseTimeout(_GLOBAL.uploadNoteToIPFS(note, credentials), 30000).catch(_markProviderFailed(failedProviders, 'ipfs'));
 	} else {
 		await Promise.allSettled(nonIpfsPromises);
 	}
@@ -1351,8 +1375,8 @@ async function listNotes({credentials, nostrPrivateKey, nostrRelays, lastSync, g
 	}
 
 	let ipfsNotesPromise;
-	if ((credentials?.useDirectIpfs || credentials?.pinataJwt || credentials?.pinataApiKey) && typeof window.listNotesInIPFS === 'function') {
-		ipfsNotesPromise = window.listNotesInIPFS(credentials);
+	if ((credentials?.useDirectIpfs || credentials?.pinataJwt || credentials?.pinataApiKey) && typeof _GLOBAL.listNotesInIPFS === 'function') {
+		ipfsNotesPromise = _GLOBAL.listNotesInIPFS(credentials);
 	} else {
 		ipfsNotesPromise = Promise.resolve([]);
 	}
@@ -1510,25 +1534,25 @@ async function deleteNoteFromRemotes({noteId, credentials, nostrPrivateKey, nost
 	const promises = [];
 
 	// Remote deletions
-	if (gdriveStore.connected && typeof _GLOBAL.deleteNoteFromGoogleDrive === 'function') {
+	if (gdriveStore?.connected && typeof _GLOBAL.deleteNoteFromGoogleDrive === 'function') {
 		promises.push(_GLOBAL.deleteNoteFromGoogleDrive(noteId, remoteMeta).catch(_markProviderFailed(failedProviders, 'gdrive')));
 	}
 
 	if (credentials?.secretAccessKey && !skipS3) {
-		promises.push(_GLOBAL.deleteNoteFromS3(remoteMeta || noteId, credentials));
+		promises.push(_GLOBAL.deleteNoteFromS3(remoteMeta || noteId, credentials).catch(_markProviderFailed(failedProviders, 's3')));
 	}
 
 	if ( nostrPrivateKey && nostrRelays ) {
 		const relays = nostrRelays.split(',').map(r => r.trim());
-		promises.push(_GLOBAL.publishNoteDeletionToRelays?.(relays, nostrPrivateKey, noteId));
+		promises.push(_GLOBAL.publishNoteDeletionToRelays?.(relays, nostrPrivateKey, noteId).catch(_markProviderFailed(failedProviders, 'nostr')));
 	}
 
 	if (gitCredentials?.repoUrl && typeof _GLOBAL.deleteNoteFromGit === 'function') {
-		promises.push(_GLOBAL.deleteNoteFromGit(remoteMeta?.path || noteId, gitCredentials));
+		promises.push(_GLOBAL.deleteNoteFromGit(remoteMeta?.path || noteId, gitCredentials).catch(_markProviderFailed(failedProviders, 'git')));
 	}
 
-	if ((credentials?.useDirectIpfs || credentials?.pinataJwt || credentials?.pinataApiKey) && typeof window.deleteNoteFromIPFS === 'function') {
-		promises.push(_GLOBAL.deleteNoteFromIPFS?.(noteId, credentials));
+	if ((credentials?.useDirectIpfs || credentials?.pinataJwt || credentials?.pinataApiKey) && typeof _GLOBAL.deleteNoteFromIPFS === 'function') {
+		promises.push(_GLOBAL.deleteNoteFromIPFS(noteId, credentials).catch(_markProviderFailed(failedProviders, 'ipfs')));
 	}
 
 	await Promise.all(promises);

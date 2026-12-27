@@ -393,7 +393,9 @@ async function handlePeriodicSync() {
 		});
 
 		if (result.success) {
-			console.log('SW: Periodic sync successful', result);
+			const failedProviders = Object.keys(result.failedProviders || {}).filter(p => result.failedProviders[p]);
+			if (failedProviders.length) console.warn('SW: Periodic sync incomplete, failed providers:', failedProviders.join(', '));
+			else console.log('SW: Periodic sync successful', result);
 			
 			// Update local DB with results
 			for (const remoteNote of result.updatedNotes || []) {
@@ -408,7 +410,7 @@ async function handlePeriodicSync() {
 				await performDBOperation(META_STORE, 'readwrite', 'put', { key: 'deletedNoteIds', value: JSON.stringify(result.effectiveDeletedNoteIds) });
 			}
 
-			await performDBOperation(META_STORE, 'readwrite', 'put', { key: 'lastSync', value: new Date().toISOString() });
+			if (!failedProviders.length) await performDBOperation(META_STORE, 'readwrite', 'put', { key: 'lastSync', value: new Date().toISOString() });
 		} else {
 			console.error('SW: Periodic sync failed', result.error);
 		}
