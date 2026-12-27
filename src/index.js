@@ -1467,6 +1467,9 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 		// DEPRECATED: const noteToRestore = this.deletedNotesStack.pop(); // IndexedDB cannot store Alpine's proxies, so undo failed
 		const noteToRestore = JSON.parse(JSON.stringify(this.deletedNotesStack.pop()));
 		if (!noteToRestore) return;
+		// The deletion may already be on other devices, and they would delete this id again, so restore under a new one.
+		// The old id stays in the deletion queue.
+		noteToRestore.id = generateUniqueId(noteToRestore.title);
 
 		// Add back to local state and DB
 		this.notes.unshift(noteToRestore);
@@ -1475,9 +1478,8 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 		(this._indexedNoteSig = this._indexedNoteSig || new Map()).set(noteToRestore.id, (noteToRestore.title || '') + (noteToRestore.content || ''));
 		this.updateNotesCache();
 
-		// Remove from the S3 deletion queue
-		this.deletedNoteIds = this.deletedNoteIds.filter(id => id !== noteToRestore.id);
-		localStorage.setItem('feathernote-deleted-note-ids', JSON.stringify(this.deletedNoteIds));
+		// DEPRECATED: removed the id from the deletion queue; the restored note now has its own id
+		this.syncNotes(true);
 
 		this.showToast({ title: 'Note Restored', description: `"${noteToRestore.title}" has been restored.` });
 	},
@@ -1837,6 +1839,7 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 				}
 			};
 
+			const sentDeletedIds = [...effectiveDeletedIds];
 			const result = await synchronize({
 				notes: effectiveNotes,
 				deletedNoteIds: effectiveDeletedIds,
@@ -1875,7 +1878,9 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 
 						// Handle deletedNoteIds queue
 				if (result.effectiveDeletedNoteIds) {
-					this.deletedNoteIds = result.effectiveDeletedNoteIds;
+					// Keep ids this sync did not know about: deleted while it ran, or held back while editing
+					const unsentDeletedIds = this.deletedNoteIds.filter(id => !sentDeletedIds.includes(id));
+					this.deletedNoteIds = [...new Set([...result.effectiveDeletedNoteIds, ...unsentDeletedIds])];
 
 					if (this.deletedNoteIds.length > 0) {
 						localStorage.setItem('feathernote-deleted-note-ids', JSON.stringify(this.deletedNoteIds));

@@ -516,7 +516,8 @@ async function syncDeletedNoteIds({deletedNoteIds, credentials, gitCredentials, 
 		remoteLists.push(await _GLOBAL.downloadDeletedNotesFromIPFS?.(credentials).catch(_markProviderFailed(failedProviders, 'ipfs')).catch(noList));
 	}
 
-	remoteLists = remoteLists.filter(x => x?.ids?.length) // filter to avoid any remote with empty setup for deleted note ids
+	// DEPRECATED: remoteLists = remoteLists.filter(x => x?.ids?.length) // skipped empty lists, so the first list was never created
+	remoteLists = remoteLists.filter(x => Array.isArray(x?.ids)); // drop providers that could not be read
 
 	// --- Merge Phase ---
 	// 1. Find the master list (most recent)
@@ -552,7 +553,7 @@ async function syncDeletedNoteIds({deletedNoteIds, credentials, gitCredentials, 
 	let hasChanged = false;
 	for (const remote of remoteLists) {
 		const remoteSet = new Set(remote.ids);
-		const remoteMatches = remoteSet.size === finalIds.size && [...finalIds].every(id => remoteSet.has(id));
+		const remoteMatches = remoteSet.size === finalIdArray.length && finalIdArray.every(id => remoteSet.has(id));
 		if (!remoteMatches) {
 			hasChanged = true;
 			break;
@@ -997,19 +998,21 @@ async function synchronize({notes, deletedNoteIds, isSilent, credentials, nostrP
 		// --- Step 3: Determine which notes to delete from Remotes ---
 		let s3DeletePromise = Promise.resolve();
 		const hasS3 = !!usable.credentials.secretAccessKey;
-		if (hasS3 && effectiveDeletedNoteIds.length > 0) {
-			const s3NotesOrIds = effectiveDeletedNoteIds.map(id => remoteMetaMap.get(id) || id);
+		// Only touch notes a provider still lists; the queue keeps ids long after their notes are gone
+		const s3NotesOrIds = effectiveDeletedNoteIds.filter(id => s3Map.has(id)).map(id => s3Map.get(id));
+		if (hasS3 && s3NotesOrIds.length > 0) {
 			if (typeof _GLOBAL.deleteNotesFromS3Bulk === 'function') {
 				s3DeletePromise = _GLOBAL.deleteNotesFromS3Bulk(s3NotesOrIds, usable.credentials).catch(_markProviderFailed(failedProviders, 's3'));
 			}
 		}
 
-		const deletePromises = effectiveDeletedNoteIds.map(noteId => {
-			const remoteMeta = remoteMetaMap.get(noteId);
-			const gdriveMeta = gdriveMap?.get(noteId);
+		const noteIdsToDelete = effectiveDeletedNoteIds.filter(id => remoteMetaMap.has(id));
+		const deletePromises = noteIdsToDelete.map(noteId => {
+			// Each provider gets its own metadata: a Drive file id or S3 path does not locate the note in Git
+			const notListed = { s3: true, gdrive: !gdriveMap.has(noteId), git: !gitMap.has(noteId), nostr: !nostrMap.has(noteId), ipfs: !ipfsMap.has(noteId) };
 			return deleteNoteFromRemotes({
-				noteId, ...usable, nostrRelays, remoteMeta: gdriveMeta || remoteMeta,
-				skipS3: hasS3, failedProviders
+				noteId, ..._withoutFailedProviders(usable, notListed), nostrRelays, remoteMeta: gdriveMap.get(noteId), gitPath: gitMap.get(noteId)?.path,
+				skipS3: true, failedProviders
 			});
 		});
 
@@ -1032,7 +1035,7 @@ async function synchronize({notes, deletedNoteIds, isSilent, credentials, nostrP
 		for (let i = 0; i < deletePromises.length; i++) {
 			const deleteResult = deleteResults[i];
 			if (deleteResult.status === 'fulfilled' && s3BulkDeleteSucceeded) {
-				successfulDeletedIds.push(effectiveDeletedNoteIds[i]);
+				successfulDeletedIds.push(noteIdsToDelete[i]);
 			}
 		}
 		
@@ -1530,7 +1533,7 @@ async function listImages({credentials, nostrPrivateKey, nostrRelays}) {
 	return Array.from(mergedImages.values());
 }
 
-async function deleteNoteFromRemotes({noteId, credentials, nostrPrivateKey, nostrRelays, gdriveStore, gitCredentials, remoteMeta, skipS3 = false, failedProviders}) {
+async function deleteNoteFromRemotes({noteId, credentials, nostrPrivateKey, nostrRelays, gdriveStore, gitCredentials, remoteMeta, gitPath, skipS3 = false, failedProviders}) {
 	const promises = [];
 
 	// Remote deletions
@@ -1548,7 +1551,7 @@ async function deleteNoteFromRemotes({noteId, credentials, nostrPrivateKey, nost
 	}
 
 	if (gitCredentials?.repoUrl && typeof _GLOBAL.deleteNoteFromGit === 'function') {
-		promises.push(_GLOBAL.deleteNoteFromGit(remoteMeta?.path || noteId, gitCredentials).catch(_markProviderFailed(failedProviders, 'git')));
+		promises.push(_GLOBAL.deleteNoteFromGit(gitPath || remoteMeta?.path || noteId, gitCredentials).catch(_markProviderFailed(failedProviders, 'git')));
 	}
 
 	if ((credentials?.useDirectIpfs || credentials?.pinataJwt || credentials?.pinataApiKey) && typeof _GLOBAL.deleteNoteFromIPFS === 'function') {

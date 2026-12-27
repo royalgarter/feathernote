@@ -296,7 +296,9 @@ _GLOBAL.uploadNoteToGit = async (note, creds) => {
             const stat = await pfs.stat(currentPath);
             if (stat.type !== 'dir') throw new Error('Not a directory');
         } catch (e) {
-            await pfs.mkdir(currentPath);
+            await pfs.mkdir(currentPath).catch((mkdirErr) => {
+                if (mkdirErr.code !== 'EEXIST') throw mkdirErr; // another note uploading in parallel just created it
+            });
         }
     }
 
