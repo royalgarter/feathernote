@@ -66,6 +66,13 @@ const urlsToCache = [
 // CDN files are best effort: one unreachable CDN must not block the whole offline cache.
 const isSameOrigin = (url) => url.startsWith('/');
 
+// Other sites: cache only library hosts and what the page loads as scripts, styles, fonts and images.
+// Data requests (S3, Git, Google, Pinata) must always reach the network: a cached listing makes sync work with old data.
+const CACHED_HOSTS = ['cdn.jsdelivr.net', 'esm.sh'];
+const CACHED_DESTINATIONS = ['script', 'style', 'font', 'image'];
+const isCacheableForeignRequest = (request) => request.method === 'GET'
+	&& (CACHED_HOSTS.includes(new URL(request.url).host) || CACHED_DESTINATIONS.includes(request.destination));
+
 // A versioned URL (/index.js?v=hash) supersedes older versions of the same path, so drop those from the cache.
 const putVersioned = async (cache, request, response) => {
 	await cache.put(request, response);
@@ -97,7 +104,9 @@ self.addEventListener('fetch', (event) => {
 	const url = new URL(event.request.url);
 
 	if (url.host != self.location.host) {
-		// For all other requests, use Stale-While-Revalidate strategy.
+		if (!isCacheableForeignRequest(event.request)) return; // the browser handles it
+
+		// Libraries and assets: use Stale-While-Revalidate strategy.
 		event.respondWith(
 			caches.open(CACHE_NAME).then((cache) => {
 				return cache.match(event.request, {ignoreSearch: false}).then((cachedResponse) => {
@@ -250,6 +259,11 @@ self.addEventListener('activate', (event) => {
 					return null;
 				})
 			);
+		}).then(async () => {
+			// Older versions also cached data responses from S3, Git and Google; remove them
+			const cache = await caches.open(CACHE_NAME);
+			const isOldData = (url) => url.origin !== self.location.origin && !CACHED_HOSTS.includes(url.host);
+			await Promise.all((await cache.keys()).filter(key => isOldData(new URL(key.url))).map(key => cache.delete(key)));
 		})
 	);
 });

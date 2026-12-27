@@ -145,6 +145,118 @@ const createMarkdownContent = (note) => {
     return lines.join('\n');
 };
 
+const GIT_PUSH_ATTEMPTS = 3;
+const DELETED_NOTES_FILE = 'deleted-notes.json';
+
+const commitStagedChanges = async (config) => {
+    // Check for staged changes to avoid empty commits
+    const matrix = await git.statusMatrix({ fs, dir: GIT_DIR });
+    const hasStagedChanges = matrix.some(row => row[1] !== row[3]);
+
+    if (hasStagedChanges) {
+        try {
+            const sha = await git.commit({
+                ...config,
+                message: `Sync from FeatherNote: ${new Date().toISOString()}`,
+            });
+            console.log('GIT: Committed:', sha);
+        } catch (e) {
+            if (e.message && (e.message.includes('nothing to commit') || e.message.includes('no changes'))) {
+                console.log('GIT: Nothing to commit.');
+            } else {
+                throw e;
+            }
+        }
+    } else {
+        console.log('GIT: Nothing to commit (staged index matches HEAD).');
+    }
+};
+
+/** Map of file path to blob id for a commit; empty without a commit. */
+const listCommitFiles = async (oid) => {
+    const files = new Map();
+    if (!oid) return files;
+    await git.walk({
+        fs,
+        dir: GIT_DIR,
+        trees: [git.TREE({ ref: oid })],
+        map: async (filepath, [entry]) => {
+            if (entry && await entry.type() === 'blob') files.set(filepath, await entry.oid());
+            return true; // keep walking into folders
+        },
+    });
+    return files;
+};
+
+const readBlobBytes = async (oid) => (await git.readBlob({ fs, dir: GIT_DIR, oid })).blob;
+const readBlobText = async (oid) => new TextDecoder().decode(await readBlobBytes(oid));
+
+/** Content for a file changed on both sides: deleted ids are combined, a note keeps its newest version. */
+const resolveGitConflict = async (filepath, ourOid, theirOid) => {
+    const [ours, theirs] = await Promise.all([readBlobText(ourOid), readBlobText(theirOid)]);
+    if (filepath === DELETED_NOTES_FILE) {
+        const ids = [...new Set([...(YAML.parse(theirs)?.ids || []), ...(YAML.parse(ours)?.ids || [])])].slice(-100);
+        return YAML.stringify({ ids, updatedAt: new Date().toISOString() });
+    }
+    const updatedAt = (text) => new Date(parseFrontmatter(text).metadata.updatedAt || 0).getTime() || 0;
+    return updatedAt(ours) > updatedAt(theirs) ? ours : theirs;
+};
+
+/**
+ * Fetches the remote branch and puts our unpushed changes on top of it, file by file, so nothing on the remote is lost.
+ * Resolves to true when the remote had something new.
+ */
+const integrateRemote = async (creds) => {
+    const config = getGitConfig(creds);
+    const branch = creds.branch || 'main';
+    await commitStagedChanges(config);
+    await git.fetch({ ...config, ref: branch, singleBranch: true });
+
+    const ourOid = await git.resolveRef({ fs, dir: GIT_DIR, ref: 'HEAD' });
+    const theirOid = await git.resolveRef({ fs, dir: GIT_DIR, ref: `refs/remotes/origin/${branch}` });
+    if (ourOid === theirOid) return false;
+
+    // No common commit (for example, the remote history was rewritten): compare against nothing, so no file counts as deleted
+    const [baseOid] = await git.findMergeBase({ fs, dir: GIT_DIR, oids: [ourOid, theirOid] }).catch(() => []);
+    if (baseOid === theirOid) return false; // we are only ahead
+
+    const [base, ours, theirs] = await Promise.all([baseOid, ourOid, theirOid].map(listCommitFiles));
+    const writes = new Map();
+    for (const [filepath, oid] of ours) {
+        if (oid === base.get(filepath) || oid === theirs.get(filepath)) continue;
+        const isChangedByBoth = theirs.has(filepath) && theirs.get(filepath) !== base.get(filepath);
+        writes.set(filepath, isChangedByBoth ? await resolveGitConflict(filepath, oid, theirs.get(filepath)) : await readBlobBytes(oid));
+    }
+    const removals = [...base.keys()].filter(filepath => !ours.has(filepath) && theirs.has(filepath));
+
+    await git.writeRef({ fs, dir: GIT_DIR, ref: `refs/heads/${branch}`, value: theirOid, force: true });
+    await git.checkout({ fs, dir: GIT_DIR, ref: branch, force: true });
+
+    for (const [filepath, content] of writes) {
+        await ensureParentDirs(filepath);
+        await pfs.writeFile(`${GIT_DIR}/${filepath}`, content, typeof content === 'string' ? 'utf8' : undefined);
+        await git.add({ fs, dir: GIT_DIR, filepath });
+    }
+    for (const filepath of removals) {
+        await git.remove({ fs, dir: GIT_DIR, filepath });
+        await pfs.unlink(`${GIT_DIR}/${filepath}`);
+    }
+    await commitStagedChanges(config);
+    console.log(`GIT: Took in remote changes, kept ${writes.size + removals.length} local change(s).`);
+    return true;
+};
+
+/** Creates the folders above a repository file. */
+const ensureParentDirs = async (filepath) => {
+    let currentPath = GIT_DIR;
+    for (const part of filepath.split('/').slice(0, -1)) {
+        currentPath += '/' + part;
+        await pfs.mkdir(currentPath).catch((mkdirErr) => {
+            if (mkdirErr.code !== 'EEXIST') throw mkdirErr; // another note uploading in parallel may have created it
+        });
+    }
+};
+
 // --- Exported Functions ---
 // Explicitly attach to window to ensure global availability across scripts
 
@@ -195,14 +307,8 @@ _GLOBAL.initGit = async (creds) => {
         // Pull
         console.log('GIT: Pulling...');
         try {
-            await git.pull({
-                ...config,
-                ref: creds.branch || 'main',
-                singleBranch: true,
-                // fastForward: true, // Removed to allow merge
-                author: config.author
-            });
-
+            // DEPRECATED: git.pull() gave up when two devices changed the same file
+            await integrateRemote(creds);
             console.log('GIT: Pulled (and Merged)');
         } catch (e) {
             console.warn('Git pull failed (might be offline or conflict), continuing with local state:', e);
@@ -287,20 +393,8 @@ _GLOBAL.uploadNoteToGit = async (note, creds) => {
     const filename = `${relDir}/${note.id}.md`;
     const content = createMarkdownContent(note);
     
-    // 1. Ensure directory exists (only if it doesn't already)
-    const parts = relDir.split('/');
-    let currentPath = GIT_DIR;
-    for (const part of parts) {
-        currentPath += '/' + part;
-        try {
-            const stat = await pfs.stat(currentPath);
-            if (stat.type !== 'dir') throw new Error('Not a directory');
-        } catch (e) {
-            await pfs.mkdir(currentPath).catch((mkdirErr) => {
-                if (mkdirErr.code !== 'EEXIST') throw mkdirErr; // another note uploading in parallel just created it
-            });
-        }
-    }
+    // 1. Ensure directory exists
+    await ensureParentDirs(filename);
 
     // 2. Write to FS
     await pfs.writeFile(`${GIT_DIR}/${filename}`, content, 'utf8');
@@ -388,57 +482,22 @@ _GLOBAL.finishGitSync = async (creds) => {
         const config = getGitConfig(creds);
         const remoteRef = creds.branch || 'main';
 
-        // 0. Check for staged changes to avoid empty commits
-        const matrix = await git.statusMatrix({ fs, dir: GIT_DIR });
-        const hasStagedChanges = matrix.some(row => row[1] !== row[3]);
+        await commitStagedChanges(config);
 
-        // 1. Commit if changes exist
-        if (hasStagedChanges) {
-            try {
-                const sha = await git.commit({
-                    ...config,
-                    message: `Sync from FeatherNote: ${new Date().toISOString()}`,
-                });
-                console.log('GIT: Committed:', sha);
-            } catch (e) {
-                if (e.message && (e.message.includes('nothing to commit') || e.message.includes('no changes'))) {
-                    console.log('GIT: Nothing to commit.');
-                } else {
-                    throw e;
-                }
-            }
-        } else {
-            console.log('GIT: Nothing to commit (staged index matches HEAD).');
-        }
-        
-        // 2. Push with Fallbacks (always try, to push any existing local commits or merges)
+        // Push. When the remote moved on, take its changes in and try again.
+        // DEPRECATED: the last fallback was a force push, which erased notes pushed from other devices
         const pushOptions = { ...config, url: creds.repoUrl, ref: remoteRef };
-        try {
-            // Attempt 1: Standard Push
-            console.log('GIT: Pushing...');
-            await git.push(pushOptions);
-            console.log('GIT: Pushed successfully.');
-
-        } catch (pushErr) {
-            console.warn('GIT: Push failed, attempting to pull and retry:', pushErr);
-
+        for (let attempt = 1; ; attempt++) {
             try {
-                // Attempt 2: Pull (Fetch + Merge) then Push
-                await git.pull({
-                    ...pushOptions,
-                    singleBranch: true,
-                    author: config.author
-                });
-                console.log('GIT: Pull successful. Retrying push...');
-
+                console.log('GIT: Pushing...');
                 await git.push(pushOptions);
-                console.log('GIT: Pushed successfully after merge.');
-
-            } catch (retryErr) {
-                // Attempt 3: Force Push (final fallback)
-                console.warn('GIT: Standard push failed after merge. Attempting force push as final fallback:', retryErr);
-                await git.push({ ...pushOptions, force: true });
-                console.log('GIT: Force push successful.');
+                console.log('GIT: Pushed successfully.');
+                break;
+            } catch (pushErr) {
+                if (attempt === GIT_PUSH_ATTEMPTS) throw pushErr;
+                console.warn('GIT: Push failed, taking in remote changes and retrying:', pushErr);
+                const isIntegrated = await integrateRemote(creds);
+                if (!isIntegrated) throw pushErr; // nothing new on the remote, so the push failed for another reason
             }
         }
     } catch (e) {
