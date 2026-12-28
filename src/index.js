@@ -1929,7 +1929,7 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 				// After notes are synced, sync images
 				let isImageSyncComplete = true;
 				if (encryptedSettings) {
-					const imageSyncResult = await synchronizeImages({encryptedSettings, userId, nostrPrivateKey: this.isNostrActive() ? this.nostrPrivateKey : null, nostrRelays: this.nostrRelays});
+					const imageSyncResult = await synchronizeImages({encryptedSettings, userId, nostrPrivateKey: this.isNostrActive() ? this.nostrPrivateKey : null, nostrRelays: this.nostrRelays, gdriveStore: this.gdriveStore});
 					if (imageSyncResult.success) {
 						const { uploadedImageCount, downloadedImageCount, deletedOrphanCount, failedImageCount, localOnlyImageCount } = imageSyncResult;
 						if (failedImageCount > 0) {
@@ -1937,8 +1937,8 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 							this.lastSyncHash = null; // so the next sync tries these images again
 							if (!isSilent) this.showToast({ variant: 'error', title: 'Incomplete Image Sync', description: `${failedImageCount} image(s) could not be synced. The next sync will try again.` });
 						}
-						if (!isSilent && !credentials?.secretAccessKey && localOnlyImageCount > 0) {
-							this.showToast({ title: 'Images Not Backed Up', description: `${localOnlyImageCount} image(s) are only on this device. Images sync through S3 only, so set up S3 to back them up.` });
+						if (!isSilent && localOnlyImageCount > 0) {
+							this.showToast({ title: 'Images Not Backed Up', description: `${localOnlyImageCount} image(s) are only on this device. Connect Google Drive or set up S3 to back them up.` });
 						}
 						if (!isSilent && (uploadedImageCount > 0 || downloadedImageCount > 0 || deletedOrphanCount > 0)) {
 							let description = `${uploadedImageCount} uploaded, ${downloadedImageCount} downloaded.`;

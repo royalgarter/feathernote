@@ -16,6 +16,10 @@ _GLOBAL = _GLOBAL || (typeof window !== 'undefined' ? window : self);
 const GDRIVE_API_KEY = ''; // Placeholder - might not be needed for AppData folder access
 const GDRIVE_SCOPES = 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/userinfo.email openid';
 const APP_FOLDER_NAME = 'FeatherNote';
+// Not inside APP_FOLDER_NAME: older app versions read every file in there as a note
+const IMAGE_FOLDER_NAME = 'FeatherNote Images';
+const DRIVE_FILES_URL = 'https://www.googleapis.com/drive/v3/files';
+const DRIVE_UPLOAD_URL = 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable';
 const GDRIVE_NO_TOKEN_MESSAGE = 'Google Drive is not signed in.';
 
 let gapiInited = false;
@@ -24,6 +28,7 @@ let tokenClient;
 let accessToken = null;
 let REMOTE_GOOGLEDRIVE_FILES = [];
 let appFolderId = null;
+let imageFolderId = null;
 
 // --- Initialization Functions ---
 
@@ -222,6 +227,26 @@ async function ensureFolder(path, parentId) {
 }
 
 /**
+ * Finds a folder by name, or creates it at the top of the user's Drive.
+ * @param {string} name The folder name.
+ * @returns {Promise<string>} The ID of the folder.
+ */
+async function findOrCreateFolder(name) {
+	const response = await gapi.client.drive.files.list({
+		q: `mimeType = 'application/vnd.google-apps.folder' and name = '${name}' and trashed = false`,
+		fields: 'files(id, name)',
+		spaces: 'drive',
+	});
+	if (response.result.files?.length > 0) return response.result.files[0].id;
+
+	const createResponse = await gapi.client.drive.files.create({
+		resource: { name, mimeType: 'application/vnd.google-apps.folder' },
+		fields: 'id'
+	});
+	return createResponse.result.id;
+}
+
+/**
  * Ensures the 'FeatherNote' folder exists in the user's Drive.
  * @returns {Promise<string>} The ID of the folder.
  */
@@ -229,30 +254,7 @@ async function ensureAppFolder() {
 	if (appFolderId) return appFolderId;
 
 	try {
-		// 1. Search for the folder
-		const response = await gapi.client.drive.files.list({
-			q: `mimeType = 'application/vnd.google-apps.folder' and name = '${APP_FOLDER_NAME}' and trashed = false`,
-			fields: 'files(id, name)',
-			spaces: 'drive',
-		});
-
-		if (response.result.files && response.result.files.length > 0) {
-			appFolderId = response.result.files[0].id;
-			return appFolderId;
-		}
-
-		// 2. If not found, create it
-		const fileMetadata = {
-			'name': APP_FOLDER_NAME,
-			'mimeType': 'application/vnd.google-apps.folder'
-		};
-
-		const createResponse = await gapi.client.drive.files.create({
-			resource: fileMetadata,
-			fields: 'id'
-		});
-
-		appFolderId = createResponse.result.id;
+		appFolderId = await findOrCreateFolder(APP_FOLDER_NAME);
 		return appFolderId;
 
 	} catch (err) {
@@ -327,6 +329,7 @@ _GLOBAL.signOutFromGoogleDrive = function() {
 			accessToken = null;
 			setGapiToken(null);
 			appFolderId = null;
+			imageFolderId = null;
 
 			const app = Alpine.$data(document.querySelector('#main-app'));
 			if (app.gdriveStore) {
@@ -613,3 +616,74 @@ _GLOBAL.deleteNoteFromGoogleDrive = async function(noteId, remoteMeta = null) {
 	}
 };
 
+// --- Images ---
+
+/** Signed fetch for image bytes, which gapi cannot carry. Errors have the shape that callDriveApi expects. */
+async function fetchFromDrive(url, options = {}) {
+	const response = await fetch(url, { ...options, headers: { ...options.headers, 'Authorization': `Bearer ${accessToken}` } });
+	if (response.ok) return response;
+	const message = `Google Drive answered ${response.status}`;
+	throw Object.assign(new Error(message), { status: response.status, result: { error: { code: response.status, message } } });
+}
+
+/**
+ * Lists the images in Google Drive. Rejects when Drive cannot be read.
+ * @returns {Promise<Array>} List of { id, fileId, source: 'gdrive' }
+ */
+_GLOBAL.listImagesInGDrive = async function() {
+	if (!accessToken) throw new Error(GDRIVE_NO_TOKEN_MESSAGE);
+	const images = [];
+	let pageToken = null;
+	do {
+		const { result } = await callDriveApi(() => gapi.client.drive.files.list({
+			q: "appProperties has { key='featherNoteType' and value='image' } and trashed = false",
+			fields: 'nextPageToken, files(id, appProperties)',
+			spaces: 'drive',
+			pageSize: 1000,
+			pageToken,
+		}));
+		images.push(...result.files.map(file => ({ id: file.appProperties.imageId, fileId: file.id, source: 'gdrive' })));
+		pageToken = result.nextPageToken;
+	} while (pageToken);
+	return images;
+};
+
+/**
+ * Uploads an image to Google Drive.
+ * @param {Object} image The image record { id, blob }.
+ */
+_GLOBAL.uploadImageToGDrive = async function({ id, blob }) {
+	if (!accessToken) throw new Error(GDRIVE_NO_TOKEN_MESSAGE);
+	try {
+		imageFolderId = imageFolderId || await callDriveApi(() => findOrCreateFolder(IMAGE_FOLDER_NAME));
+		const mimeType = blob.type || 'application/octet-stream';
+		const metadata = {
+			name: `${id}.${mimeType.split('/')[1].split('+')[0]}`,
+			mimeType,
+			parents: [imageFolderId],
+			appProperties: { featherNoteType: 'image', imageId: id },
+		};
+		const session = await callDriveApi(() => fetchFromDrive(DRIVE_UPLOAD_URL, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+			body: JSON.stringify(metadata),
+		}));
+		const uploadUrl = session.headers.get('Location');
+		if (!uploadUrl) throw new Error('Google Drive did not start the image upload.');
+		const response = await callDriveApi(() => fetchFromDrive(uploadUrl, { method: 'PUT', body: blob }));
+		if (!(await response.json()).id) throw new Error('Google Drive did not store the image.');
+	} catch (err) {
+		imageFolderId = null; // look the folder up again next time, in case it was removed
+		throw err;
+	}
+};
+
+/**
+ * Downloads an image from Google Drive.
+ * @param {string} fileId The ID of the Drive file.
+ * @returns {Promise<Blob>}
+ */
+_GLOBAL.downloadImageFromGDrive = async function(fileId) {
+	const response = await callDriveApi(() => fetchFromDrive(`${DRIVE_FILES_URL}/${fileId}?alt=media`));
+	return response.blob();
+};
