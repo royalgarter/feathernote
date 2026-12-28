@@ -505,10 +505,11 @@ const addImageDB = (image) => performDBOperation(IMAGE_STORE, 'readwrite', 'add'
 const getImageDB = (id) => performDBOperation(IMAGE_STORE, 'readonly', 'get', id);
 const updateImageDB = (image) => performDBOperation(IMAGE_STORE, 'readwrite', 'put', image);
 const deleteImageDB = (id) => performDBOperation(IMAGE_STORE, 'readwrite', 'delete', id);
-const getUnsyncedImagesDB = async () => {
-	const allImages = await performDBOperation(IMAGE_STORE, 'readonly', 'getAll');
-	return allImages.filter(img => !img.synced);
-};
+// DEPRECATED: the synced flag alone is not reliable, see synchronizeImages
+// const getUnsyncedImagesDB = async () => {
+// 	const allImages = await performDBOperation(IMAGE_STORE, 'readonly', 'getAll');
+// 	return allImages.filter(img => !img.synced);
+// };
 
 const getNotesDB = () => performDBOperation(NOTE_STORE, 'readonly', 'getAll');
 const getNoteDB = (id) => performDBOperation(NOTE_STORE, 'readonly', 'get', id);
@@ -1282,14 +1283,19 @@ async function synchronizeImages({encryptedSettings, userId, nostrPrivateKey, no
 			throw new Error('Failed to decrypt credentials.');
 		}
 
-		// 1. Upload unsynced local images
+		// 1. Upload local images that S3 does not have. Compare with the S3 list and not only the synced flag:
+		// older versions also set that flag when S3 was not configured and nothing was uploaded.
+		let remoteImageMetas = await listImages({credentials, nostrPrivateKey, nostrRelays});
+		let storedImageIds = new Set(remoteImageMetas.filter(meta => meta.source === 's3').map(meta => meta.id));
 		let uploadedImageCount = 0;
 		let failedImageCount = 0;
-		let unsyncedImages = await getUnsyncedImagesDB();
-		for (let image of unsyncedImages) {
+		let localImages = await performDBOperation(IMAGE_STORE, 'readonly', 'getAll');
+		for (let image of localImages.filter(img => !img.synced || !storedImageIds.has(img.id))) {
 			try {
-				await uploadImage({image, credentials, nostrPrivateKey, nostrRelays});
-				await updateImageDB({ ...image, synced: true });
+				const isStored = await uploadImage({image, credentials, nostrPrivateKey, nostrRelays});
+				if (isStored || image.synced) await updateImageDB({ ...image, synced: isStored });
+				if (!isStored) continue;
+				storedImageIds.add(image.id);
 				uploadedImageCount++;
 			} catch (uploadError) {
 				failedImageCount++;
@@ -1310,7 +1316,6 @@ async function synchronizeImages({encryptedSettings, userId, nostrPrivateKey, no
 
 		// 3. Download missing referenced images
 		let downloadedImageCount = 0;
-		let remoteImageMetas = await listImages({credentials, nostrPrivateKey, nostrRelays});
 		let remoteImageIds = new Set(remoteImageMetas.map(x => x.id));
 
 		for (let imageId of referencedImageIds) {
@@ -1336,9 +1341,12 @@ async function synchronizeImages({encryptedSettings, userId, nostrPrivateKey, no
 
 		// GC Local (IndexedDB)
 		let allLocalImages = await performDBOperation(IMAGE_STORE, 'readonly', 'getAll');
+		// Only remove images that S3 also has. An image can look unused while it is not: the text of
+		// encrypted notes cannot be searched, and a deleted note can still be restored with undo.
 		let localOrphanIds = allLocalImages
-			.filter(img => !referencedImageIds.has(img.id))
+			.filter(img => !referencedImageIds.has(img.id) && storedImageIds.has(img.id))
 			.map(img => img.id);
+		let localOnlyImageCount = allLocalImages.filter(img => referencedImageIds.has(img.id) && !storedImageIds.has(img.id)).length;
 
 		for (let orphanId of localOrphanIds) {
 			await deleteImageDB(orphanId);
@@ -1364,7 +1372,7 @@ async function synchronizeImages({encryptedSettings, userId, nostrPrivateKey, no
 			}
 		}
 
-		return { success: true, uploadedImageCount, downloadedImageCount, deletedOrphanCount, failedImageCount };
+		return { success: true, uploadedImageCount, downloadedImageCount, deletedOrphanCount, failedImageCount, localOnlyImageCount };
 	} catch (error) {
 		console.error('synchronizeImages error:', error);
 		return { success: false, error: error.message };
@@ -1401,6 +1409,7 @@ async function uploadNote({note, credentials, nostrPrivateKey, nostrRelays, gitC
 	}
 }
 
+/** Resolves to true when the image is stored in S3, the only provider that images can be downloaded from. */
 async function uploadImage({image, credentials, nostrPrivateKey, nostrRelays}) {
 	const promises = [];
 
@@ -1415,6 +1424,7 @@ async function uploadImage({image, credentials, nostrPrivateKey, nostrRelays}) {
 	}
 
 	await Promise.all(promises);
+	return !!credentials?.secretAccessKey;
 }
 
 async function listNotes({credentials, nostrPrivateKey, nostrRelays, lastSync, gitCredentials, gdriveStore, onProgress}) {
@@ -1572,7 +1582,9 @@ async function listImages({credentials, nostrPrivateKey, nostrRelays}) {
 		promiseTimeout(nostrImagesPromise)
 	]);
 
-	const s3Images = s3Res.status === 'fulfilled' ? s3Res.value : [];
+	// A list that failed is not an empty S3: stop, so images are not all uploaded again
+	if (s3Res.status === 'rejected') throw s3Res.reason;
+	const s3Images = s3Res.value;
 	const nostrImageRecords = nostrRes.status === 'fulfilled' ? nostrRes.value : [];
 
 	const mergedImages = new Map();

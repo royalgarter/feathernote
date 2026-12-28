@@ -1931,11 +1931,14 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 				if (encryptedSettings) {
 					const imageSyncResult = await synchronizeImages({encryptedSettings, userId, nostrPrivateKey: this.isNostrActive() ? this.nostrPrivateKey : null, nostrRelays: this.nostrRelays});
 					if (imageSyncResult.success) {
-						const { uploadedImageCount, downloadedImageCount, deletedOrphanCount, failedImageCount } = imageSyncResult;
+						const { uploadedImageCount, downloadedImageCount, deletedOrphanCount, failedImageCount, localOnlyImageCount } = imageSyncResult;
 						if (failedImageCount > 0) {
 							isImageSyncComplete = false;
 							this.lastSyncHash = null; // so the next sync tries these images again
 							if (!isSilent) this.showToast({ variant: 'error', title: 'Incomplete Image Sync', description: `${failedImageCount} image(s) could not be synced. The next sync will try again.` });
+						}
+						if (!isSilent && !credentials?.secretAccessKey && localOnlyImageCount > 0) {
+							this.showToast({ title: 'Images Not Backed Up', description: `${localOnlyImageCount} image(s) are only on this device. Images sync through S3 only, so set up S3 to back them up.` });
 						}
 						if (!isSilent && (uploadedImageCount > 0 || downloadedImageCount > 0 || deletedOrphanCount > 0)) {
 							let description = `${uploadedImageCount} uploaded, ${downloadedImageCount} downloaded.`;
@@ -3618,6 +3621,7 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 		
 		this.showToast({ title: 'Settings Saved', description: 'Your encrypted settings have been updated.' });
 		// this.settingsDialogIsOpen = false;
+		this.lastSyncHash = null; // a new provider needs a sync even when no note changed
 		this.syncNotes(true);
 	},
 
