@@ -156,6 +156,71 @@ const ensureMermaid = _loadOnce(async () => {
 	mermaid.initialize({ startOnLoad: false, theme: 'default' });
 });
 
+// --- Typing in very long paragraphs ---
+const LONG_LINE_LENGTH = 5000;
+const LONG_LINE_PAUSE_MS = 400;
+const LONG_LINE_MAX_WAIT_MS = 10000;
+const TYPING_INPUT_TYPES = ['insertText', 'insertCompositionText', 'deleteContentBackward'];
+
+/**
+ * With soft keyboards the browser draws a typed letter itself, then CodeMirror reads it back (80 ms later) and rebuilds the line.
+ * Rebuilding a very long line takes longer than the gap between keys, so there wait for a short pause in typing.
+ * Uses CodeMirror 5 internals (display.input of the contenteditable input style); EasyMDE is pinned to 2.21.0.
+ */
+function deferLongLineReads(cm, container) {
+	const input = cm.display?.input;
+	if (!input?.readFromDOMSoon || !input.updateFromDOM || cm.state.defersLongLineReads) return; // the textarea input style has no such read
+	cm.state.defersLongLineReads = true;
+
+	const readSoon = input.readFromDOMSoon;
+	const onKeyPress = input.onKeyPress;
+	const getValue = cm.getValue;
+	let pendingSince = 0;
+	let isTyping = false;
+
+	const isInLongLine = () => (cm.getLine(cm.getCursor().line)?.length || 0) > LONG_LINE_LENGTH;
+	const isComposing = () => !!input.composing && !input.composing.done;
+	const read = () => {
+		input.readDOMTimeout = null;
+		if (isComposing()) return;
+		input.composing = null;
+		input.updateFromDOM();
+	};
+	// Anything that uses the editor's text or cursor must see the letters typed so far
+	const flush = () => {
+		if (input.readDOMTimeout === null || isComposing()) return;
+		clearTimeout(input.readDOMTimeout);
+		read();
+	};
+
+	input.readFromDOMSoon = () => {
+		if (!isInLongLine()) return readSoon.call(input);
+		if (input.readDOMTimeout === null) pendingSince = Date.now();
+		clearTimeout(input.readDOMTimeout);
+		const timeLeft = Math.max(0, pendingSince + LONG_LINE_MAX_WAIT_MS - Date.now());
+		input.readDOMTimeout = setTimeout(read, isTyping ? Math.min(LONG_LINE_PAUSE_MS, timeLeft) : 80);
+	};
+	// iOS and hardware keyboards send a keypress for each letter, which CodeMirror handles with a full rebuild; let the browser type it instead
+	input.onKeyPress = (e) => {
+		if (e.charCode >= 32 && isInLongLine() && !cm.somethingSelected() && !cm.isReadOnly()) return;
+		flush();
+		onKeyPress.call(input, e);
+	};
+	const ensurePolled = input.ensurePolled;
+	input.ensurePolled = () => {
+		flush();
+		ensurePolled.call(input);
+	};
+	cm.getValue = (...args) => {
+		flush();
+		return getValue.apply(cm, args);
+	};
+	const field = cm.getInputField();
+	field.addEventListener('beforeinput', (e) => { isTyping = TYPING_INPUT_TYPES.includes(e.inputType); }, true);
+	field.addEventListener('blur', flush, true);
+	container?.addEventListener('pointerdown', flush, true); // toolbar buttons
+}
+
 // --- Crypto Helpers ---
 
 // Helper function to convert buffer to base64

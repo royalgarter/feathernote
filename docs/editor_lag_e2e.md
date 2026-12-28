@@ -39,7 +39,7 @@ Check what runs per keystroke / per change:
 - [x] Vietnamese word count
 - [x] Editor load time: load only EasyMDE up front, lazy preview libraries and Mermaid, search index outside Alpine reactivity
 - [x] Deleting a note: queue the deletion for sync, and make undo work (found during these tests)
-- [ ] Very long paragraphs
+- [x] Very long paragraphs: rebuild the line after a typing pause instead of between keys
 
 Per fix: change, re-run harness, keep only if metric improves. Likely candidates (confirm first):
 - Debounce or drop per-keystroke Alpine state sync; read `easyMDEInstance.value()` only on save.

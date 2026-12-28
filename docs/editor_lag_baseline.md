@@ -86,3 +86,23 @@ The word count also handles Vietnamese letters now, so it no longer matches Easy
 | 10 Mbps, 40 ms | after 8 s idle | 1040 → 453.3 | 210 → 212 | 939.4 → 211.7 |
 
 Opening a note with the libraries already loaded (single runs, mobile-4x): 300k 1350.1 → 484.1 ms, 100k 737.6 → 483.8 ms, 1k unchanged at about 450 ms (EasyMDE's own setup).
+
+## Fix 4: very long paragraphs
+
+CodeMirror read the typed letter back 80 ms after each key and rebuilt the whole wrapped line. On the simulated phone that
+rebuild took about 110 ms, so the next key often had to wait. In lines over 5000 characters, `deferLongLineReads`
+(`src/helpers.js`) now waits for a 400 ms pause in typing, or 10 s at most. Reading the text, commands, toolbar taps and
+leaving the editor still bring CodeMirror up to date at once.
+
+Time from key press to letter on screen, including time spent waiting (mobile viewport, 4x CPU, 40 keys, two runs each):
+
+| Paragraph | Gap between keys | p50 before | p50 after | p95 before | p95 after |
+|---|---|---|---|---|---|
+| 52 KB | 120 ms | 120-149 | 65 | 239-276 | 71-76 |
+| 52 KB | 200 ms | 85-107 | 64 | 134-154 | 74 |
+| 10 KB | 120 ms | 42-46 | 27 | 65-66 | 29-30 |
+
+`e2e/editor-lag.mjs` starts its clock when the page handles the key, so it misses the waiting time: its p50 stays about 62 ms.
+It does show the work per key (136 to 71 ms) and long tasks (40 to 1).
+
+The remaining 65 ms is the browser's own layout and paint of the paragraph, which CodeMirror 5 cannot avoid.

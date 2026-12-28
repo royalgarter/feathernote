@@ -2491,6 +2491,7 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 			window.easyMDEInstance.uniqueId = id;
 
 			const cm = window.easyMDEInstance.codemirror;
+			deferLongLineReads(cm, cm.getWrapperElement().closest('.EasyMDEContainer'));
 
 			// Fix for mobile: when select all + backspace is pressed, clear the editor
 			// Mobile browsers don't always properly handle backspace when all text is selected
