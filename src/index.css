@@ -167,6 +167,8 @@
 
 @media (max-width: 768px) {
 	.EasyMDEContainer .editor-toolbar {
+		/* DEPRECATED: sticky positioning on mobile can cover the editor while selecting text. */
+		position: static;
 		background-color: white;
 	}
 }
@@ -177,13 +179,13 @@
 	}
 }
 
-/* Android: native select popup (copy/search/translate) renders above the selection start;
-   with text on the first line it lands under the sticky toolbar. Mimic an empty first line. */
+/* DEPRECATED: extra mobile padding above the first line.
 @media (max-width: 768px) {
 	.EasyMDEContainer .CodeMirror-lines {
 		padding-top: 3rem;
 	}
 }
+*/
 
 .EasyMDEContainer .editor-preview {
 	/*padding-left: 40px;*/
