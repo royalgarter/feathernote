@@ -272,17 +272,13 @@
 	display: none;
 }
 
-.EasyMDEContainer [role="toolbar"].fullscreen {
-	margin-top: 4rem;
-}
-
-.EasyMDEContainer .CodeMirror-fullscreen {
-	margin-top: 4rem;
-}
-
+/* DEPRECATED: fullscreen offsets reserved space for the now-hidden app header.
+.EasyMDEContainer [role="toolbar"].fullscreen,
+.EasyMDEContainer .CodeMirror-fullscreen,
 .EasyMDEContainer .editor-preview-active-side {
 	margin-top: 4rem;
 }
+*/
 
 .cm-s-easymde .cm-header-1 {
 	font-size: 1.3rem;

@@ -51,7 +51,7 @@
 		</button>
 	</div>
 	<!-- AppShellHeader -->
-	<header class="sticky top-0 w-full border-b bg-white z-20">
+	<header class="sticky top-0 w-full border-b bg-white z-20" x-show="editingNoteId === null">
 		<!-- DEPRECATED: 'container' replaced by bodyWidth setting (matches main) -->
 		<div class="flex h-16 items-center justify-between py-2 w-full mx-auto px-4"
 			:class="editingNoteId === null ? BODY_WIDTH_CLASSES[bodyWidth] : ''">
@@ -168,14 +168,16 @@
 
 		<!-- Note Editor View -->
 		<template x-if="editingNoteId !== null">
-			<div id="note-editor" class="p-1 md:p-4" style="height: 100vh;max-height: calc(100vh - 4.1rem);">
+			<!-- DEPRECATED: p-1 and max-height reserved space for the app header. -->
+			<div id="note-editor" class="px-0 py-1 md:p-4" style="height: 100vh;">
 				<div class="flex justify-between items-center mb-4">
 					<h3 class="text-lg font-semibold" x-text="noteEditorNoteId ? ('Editing: #' + noteEditorNoteId) : 'New Note'"></h3>
 					<button @click="(noteEditorContent != window.easyMDEInstance?.value()) && saveNote(); cancelEdit();" class="cursor-pointer" aria-label="Close">
 						<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-x"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
 					</button>
 				</div>
-				<div class="mb-4">
+				<!-- DEPRECATED: mb-4 left too much space below the title. -->
+				<div class="mb-1">
 					<input type="text" id="note-title" x-model="noteEditorTitle" class="block w-full border p-2" :readonly="noteEditorTitle == 'Shared Inbox'" placeholder="Note Title" />
 					<!-- DEPRECATED: moved into the EasyMDE toolbar (scissors icon, see updateSplitInboxButton) -->
 					<!-- <button x-show="noteEditorTitle == 'Shared Inbox'" @click="handleSplitSharedInbox()" class="mt-2 border px-3 py-1 cursor-pointer" title="Move each task line into its own note">Split into notes</button> -->
