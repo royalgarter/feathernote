@@ -5,6 +5,7 @@ const NOTES_LIST_SNAPSHOT = { page: [], totalPages: 0 };
 // Memo for filteredNotes: the getter runs several times per render, and a fuzzy search over every note is the costly part.
 const FILTER_MEMO = { key: null, result: [] };
 const SEARCH_DEBOUNCE_MS = 250;
+const IS_ANDROID = /Android/i.test(navigator.userAgent);
 const TAG_HASH_PREFIX = '#tag=';
 const BODY_WIDTH_OPTIONS = [{ value: 'full', label: 'Full' }, { value: '6xl', label: '6xl' }, { value: '2xl', label: '2xl' }];
 const BODY_WIDTH_CLASSES = { full: 'max-w-full', '6xl': 'md:max-w-6xl', '2xl': 'md:max-w-2xl' }; // caps apply on desktop only
@@ -2164,7 +2165,8 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 			window.easyMDEInstance = window.easyMDEInstance || new EasyMDE({
 				element: document.getElementById('note-content'),
 				unorderedListStyle: "-",
-				lineNumbers: true,
+				// DEPRECATED: lineNumbers: true; temporarily hide the gutter on Android to test native selection.
+				lineNumbers: !IS_ANDROID,
 				lineWrapping: true,
 				promptURLs: true,
 				spellChecker: false,
@@ -2969,7 +2971,8 @@ document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 				const isLong = finalContent.length > EDITOR_LONG_NOTE_THRESHOLD;
 				if (this._lastEditorLongMode !== isLong) {
 					this._lastEditorLongMode = isLong;
-					window.easyMDEInstance.codemirror.setOption('lineNumbers', !isLong);
+					// DEPRECATED: lineNumbers followed only the long-note mode.
+					window.easyMDEInstance.codemirror.setOption('lineNumbers', !IS_ANDROID && !isLong);
 				}
 			}
 		} else {
