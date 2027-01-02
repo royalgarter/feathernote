@@ -328,3 +328,11 @@
 		transition-duration: 0s;
 	}
 }
+
+.editor-id-suffix {
+	flex-shrink: 0;
+	max-width: 8rem;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}

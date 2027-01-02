@@ -27,6 +27,13 @@ const scheduleWordCount = (el) => {
 document.addEventListener('alpine:init', () => { Alpine.data('mainApp', () => ({
 	GOOGLE_CLIENT_ID: document.querySelector('head meta[name="GOOGLE_CLIENT_ID"]').content || '',
 
+	get editorIdParts() {
+		const id = this.noteEditorNoteId || '';
+		const parts = id.split('-');
+		if (id.length <= 30 || parts.length < 3) return { start: id, end: '' };
+		return { start: parts[0] + '-…-', end: parts[parts.length - 1] };
+	},
+
 	// --- App Data ---
 	toasts: [],
 	toastIdCounter: 0,

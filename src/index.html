@@ -171,8 +171,11 @@
 			<!-- DEPRECATED: p-1 and max-height reserved space for the app header. -->
 			<div id="note-editor" class="px-0 py-1 md:p-4" style="height: 100vh;">
 				<div class="flex justify-between items-center mb-4">
-					<h3 class="text-lg font-semibold" x-text="noteEditorNoteId ? ('Editing: #' + noteEditorNoteId) : 'New Note'"></h3>
-					<button @click="(noteEditorContent != window.easyMDEInstance?.value()) && saveNote(); cancelEdit();" class="cursor-pointer" aria-label="Close">
+					<!-- DEPRECATED: the full editing label could wrap and push the close button off screen. -->
+					<h3 class="text-lg font-semibold flex min-w-0" :title="noteEditorNoteId ? 'Editing: #' + noteEditorNoteId : 'New Note'">
+						<span class="truncate" x-text="noteEditorNoteId ? 'Editing: #' + editorIdParts.start : 'New Note'"></span><span class="editor-id-suffix" x-text="editorIdParts.end"></span>
+					</h3>
+					<button @click="(noteEditorContent != window.easyMDEInstance?.value()) && saveNote(); cancelEdit();" class="cursor-pointer flex items-center justify-center w-12 h-12 flex-shrink-0" aria-label="Close">
 						<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-x"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
 					</button>
 				</div>
