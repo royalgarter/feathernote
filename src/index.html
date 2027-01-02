@@ -170,7 +170,8 @@
 		<template x-if="editingNoteId !== null">
 			<!-- DEPRECATED: p-1 and max-height reserved space for the app header. -->
 			<div id="note-editor" class="px-0 py-1 md:p-4" style="height: 100vh;">
-				<div class="flex justify-between items-center mb-4">
+				<!-- DEPRECATED: mb-4 left too much space above the title input. -->
+				<div class="flex justify-between items-center mb-1">
 					<!-- DEPRECATED: the full editing label could wrap and push the close button off screen. -->
 					<h3 class="text-lg font-semibold flex min-w-0" :title="noteEditorNoteId ? 'Editing: #' + noteEditorNoteId : 'New Note'">
 						<span class="truncate" x-text="noteEditorNoteId ? 'Editing: #' + editorIdParts.start : 'New Note'"></span><span class="editor-id-suffix" x-text="editorIdParts.end"></span>
